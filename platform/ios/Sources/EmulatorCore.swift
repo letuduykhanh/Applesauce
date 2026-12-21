@@ -126,6 +126,9 @@ final class EmulatorCore {
         // Frame-rate cap: 30 saves heat and battery, 60 is the device rate.
         let fpsLimit = UserDefaults.standard.integer(forKey: "fpsLimit")
         setenv("TOUCHHLE_FPS_LIMIT", fpsLimit == 30 ? "30" : "60", 1)
+        // Wide screen: 0 keeps the game's aspect, 1 widens to 16:9, 2 fills the screen.
+        let wideScreen = UserDefaults.standard.integer(forKey: "wideScreen")
+        setenv("TOUCHHLE_WIDE_SCREEN", String(min(max(wideScreen, 0), 2)), 1)
         // Time-split profiler (src/profile.rs): logs a [PROF] line every 5 s.
         setenv("TOUCHHLE_PROFILE", "1", 1)
         defer { running = nil }

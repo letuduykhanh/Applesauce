@@ -548,6 +548,8 @@ pub struct Window {
     /// [Self::rotatable_fullscreen] returns [true].
     fullscreen: bool,
     scale_hack: NonZeroU32,
+    /// Copy of `wide_screen` on [Options].
+    wide_screen: u8,
     host_screen_size: Option<(u32, u32)>,
     internal_gl_ins: Option<Box<dyn GLESContext>>,
     host_framebuffer: u32,
@@ -741,6 +743,7 @@ impl Window {
             viewport_y_offset: 0,
             fullscreen,
             scale_hack,
+            wide_screen: options.wide_screen,
             host_screen_size,
             internal_gl_ins: None,
             host_framebuffer: 0,
@@ -1941,8 +1944,16 @@ impl Window {
 
         let (screen_width, screen_height) = self.window.drawable_size();
 
-        let app_aspect = app_width as f32 / app_height as f32;
         let screen_aspect = screen_width as f32 / screen_height as f32;
+        let native_aspect = app_width as f32 / app_height as f32;
+        // Widen the picture sideways only as far as the setting allows. The
+        // app still draws at its own aspect, so this is a plain stretch; the
+        // limit is on landscape, where the screen is wider than the app.
+        let app_aspect = match self.wide_screen {
+            0 => native_aspect,
+            1 => native_aspect.max(16.0 / 9.0).min(screen_aspect.max(native_aspect)),
+            _ => screen_aspect.max(native_aspect),
+        };
         let (scaled_width, scaled_height) = if app_aspect < screen_aspect {
             (
                 (screen_height as f32 * app_aspect).round() as u32,

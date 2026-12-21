@@ -1309,6 +1309,7 @@ private struct GameCard: View {
 private struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("scaleHack") private var scaleHack = 2
+    @AppStorage("wideScreen") private var wideScreen = 0
     @AppStorage("orientation") private var orientation = 0
     @AppStorage("networkAccess") private var networkAccess = false
     @AppStorage("analogTilt") private var analogTilt = true
@@ -1341,6 +1342,12 @@ private struct SettingsView: View {
                         Text("2×").tag(2)
                         Text("3×").tag(3)
                         Text("4×").tag(4)
+                    }
+
+                    Picker("Screen Width", selection: $wideScreen) {
+                        Text("Original").tag(0)
+                        Text("Wide 16:9").tag(1)
+                        Text("Fill").tag(2)
                     }
 
                     Picker("Starting Orientation", selection: $orientation) {
