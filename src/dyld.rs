@@ -1517,10 +1517,8 @@ impl Dyld {
                 None
             }
             Self::SVC_LINKED_FUNCTIONS_BASE.. => {
-                let f = self.linked_host_functions.get(
-                    ((svc & !Self::SVC_LAZY_LINK_RET_FLAG) - Self::SVC_LINKED_FUNCTIONS_BASE)
-                        as usize,
-                );
+                let index = (svc & !Self::SVC_LAZY_LINK_RET_FLAG) - Self::SVC_LINKED_FUNCTIONS_BASE;
+                let f = self.linked_host_functions.get(index as usize);
                 let Some(&(symbol, f)) = f else {
                     log!(
                         "Warning: Unexpected SVC #{} at {:#x}; treating as no-op (returning to caller).",
@@ -1528,10 +1526,18 @@ impl Dyld {
                     );
                     return None;
                 };
+                crate::debug::note_host_call(index, cpu);
                 log_dbg!("Call to host function, already linked: {}", symbol);
                 Some(f)
             }
         }
+    }
+
+    /// Name of the linked host function at `index`, for the debugger report.
+    pub fn linked_host_function_name(&self, index: u32) -> Option<&'static str> {
+        self.linked_host_functions
+            .get(index as usize)
+            .map(|&(symbol, _)| symbol)
     }
 
     fn do_lazy_link(

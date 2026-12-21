@@ -89,6 +89,27 @@ pub fn host_fps() -> f32 {
     f32::from_bits(HOST_FPS_BITS.load(Ordering::Acquire))
 }
 
+/// Set and clear debugger flag bits from the host shell. See
+/// [debug::set_flags].
+pub fn debug_set_flags(set_mask: u32, clear_mask: u32) {
+    debug::set_flags(set_mask, clear_mask);
+}
+
+/// The debugger flag bits. See [debug::flags].
+pub fn debug_flags() -> u32 {
+    debug::flags()
+}
+
+/// Ask the debugger for a snapshot report. See [debug::request_snapshot].
+pub fn debug_request_snapshot() {
+    debug::request_snapshot();
+}
+
+/// Path of the most recent debugger report. See [debug::last_report].
+pub fn debug_last_report() -> Option<PathBuf> {
+    debug::last_report()
+}
+
 #[cfg(target_os = "ios")]
 pub struct HostAppMetadata {
     pub display_name: String,

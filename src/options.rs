@@ -97,6 +97,14 @@ pub struct Options {
     pub prefer_gles2_context: bool,
     pub network_access: bool,
     pub popup_errors: bool,
+    /// Arm the built-in debugger: automatic reports and the host-call ring.
+    /// Defaults to on when the `TOUCHHLE_DEBUG_ARMED` environment variable is 1.
+    pub debug_armed: bool,
+    /// Seconds without a presented frame before a stall report is written.
+    pub debug_stall_secs: u32,
+    /// Modules that print `log_dbg!` output while verbose logging is on.
+    /// `None` means the built-in default list.
+    pub debug_verbose_modules: Option<Vec<String>>,
     pub dumping_options: DumpingOptions,
     pub dumping_file: PathBuf,
     pub ignore_gl_errors: bool,
@@ -164,6 +172,9 @@ impl Default for Options {
             prefer_gles2_context: false,
             network_access: false,
             popup_errors: true,
+            debug_armed: std::env::var_os("TOUCHHLE_DEBUG_ARMED").is_some_and(|v| v == "1"),
+            debug_stall_secs: 10,
+            debug_verbose_modules: None,
             dumping_options: Default::default(),
             dumping_file: crate::paths::user_data_base_path().join("DUMP.txt"),
             ignore_gl_errors: false,
@@ -356,6 +367,22 @@ impl Options {
                     .ok_or_else(|| "Invalid value for --fps-limit=".to_string())?;
                 self.fps_limit = Some(limit);
             }
+        } else if arg == "--debug-armed" {
+            self.debug_armed = true;
+        } else if let Some(value) = arg.strip_prefix("--debug-stall-secs=") {
+            self.debug_stall_secs = value
+                .parse()
+                .ok()
+                .filter(|&secs| secs > 0)
+                .ok_or_else(|| "Invalid value for --debug-stall-secs=".to_string())?;
+        } else if let Some(value) = arg.strip_prefix("--debug-verbose-modules=") {
+            self.debug_verbose_modules = Some(
+                value
+                    .split(',')
+                    .filter(|module| !module.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            );
         } else if arg == "--force-composition" {
             self.force_composition = true;
         } else if arg == "--prefer-gles2-context" {

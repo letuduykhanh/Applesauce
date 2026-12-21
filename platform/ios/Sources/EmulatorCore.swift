@@ -60,6 +60,14 @@ enum CoreKind: String, CaseIterable, Identifiable {
     static var installed: [CoreKind] { allCases.filter(\.isAvailable) }
 }
 
+/// The debugger entry points a core exports. A core built without them still
+/// loads; `EmulatorCore.debugInterface` is then `nil`.
+struct DebugInterface {
+    let setFlags: EmulatorCore.DebugSetFlags
+    let flags: EmulatorCore.DebugFlags
+    let requestSnapshot: EmulatorCore.DebugRequestSnapshot
+}
+
 /// A loaded core dylib and the entry points looked up inside it.
 final class EmulatorCore {
     typealias RunGame = @convention(c) (
@@ -72,6 +80,9 @@ final class EmulatorCore {
     typealias MetadataFree = @convention(c) (OpaquePointer?) -> Void
     typealias RequestExit = @convention(c) () -> Void
     typealias CurrentFPS = @convention(c) () -> Float
+    typealias DebugSetFlags = @convention(c) (UInt32, UInt32) -> Void
+    typealias DebugFlags = @convention(c) () -> UInt32
+    typealias DebugRequestSnapshot = @convention(c) () -> Void
 
     let kind: CoreKind
     let runGame: RunGame
@@ -85,6 +96,7 @@ final class EmulatorCore {
     let metadataFree: MetadataFree
     let requestExit: RequestExit
     let currentFPS: CurrentFPS
+    let debugInterface: DebugInterface?
 
     /// Cores are never unloaded: a core that has run a game leaves SDL and its
     /// audio and CPU state behind it, and there is nothing to gain from
@@ -105,6 +117,12 @@ final class EmulatorCore {
     static func withRunning<T>(_ core: EmulatorCore, _ body: () -> T) -> T {
         running = core
         setenv("TOUCHHLE_DEFAULT_OPTIONS_FILE", core.kind.defaultOptionsFileName, 1)
+        // The debugger setting also arms the core's debugger for the game it runs.
+        if UserDefaults.standard.bool(forKey: "debugOverlay") {
+            setenv("TOUCHHLE_DEBUG_ARMED", "1", 1)
+        } else {
+            unsetenv("TOUCHHLE_DEBUG_ARMED")
+        }
         defer { running = nil }
         return body()
     }
@@ -132,6 +150,12 @@ final class EmulatorCore {
             return unsafeBitCast(address, to: type)
         }
 
+        // Looked up without throwing: a core built without the debugger still loads.
+        func optionalSymbol<T>(_ name: String, as type: T.Type = T.self) -> T? {
+            guard let address = dlsym(handle, name) else { return nil }
+            return unsafeBitCast(address, to: type)
+        }
+
         self.kind = kind
         runGame = try symbol("touchhle_ios_run_game")
         metadataCreate = try symbol("touchhle_ios_game_metadata_create")
@@ -145,6 +169,19 @@ final class EmulatorCore {
         metadataFree = try symbol("touchhle_ios_game_metadata_free")
         requestExit = try symbol("touchhle_ios_request_exit")
         currentFPS = try symbol("touchhle_ios_current_fps")
+        if let setFlags = optionalSymbol("touchhle_ios_debug_set_flags", as: DebugSetFlags.self),
+           let flags = optionalSymbol("touchhle_ios_debug_flags", as: DebugFlags.self),
+           let requestSnapshot = optionalSymbol(
+               "touchhle_ios_debug_request_snapshot", as: DebugRequestSnapshot.self
+           ) {
+            debugInterface = DebugInterface(
+                setFlags: setFlags,
+                flags: flags,
+                requestSnapshot: requestSnapshot
+            )
+        } else {
+            debugInterface = nil
+        }
         loadedAllSymbols = true
     }
 }

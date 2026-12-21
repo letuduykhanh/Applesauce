@@ -486,6 +486,7 @@ impl Mem {
     // being flooded when the game repeatedly probes null-page addresses.
     #[cold]
     fn null_check_fail(at: VAddr, size: GuestUSize, is_write: bool, caller: &str) {
+        crate::debug::note_null_page(at);
         use std::collections::HashSet;
         use std::sync::Mutex;
         static SEEN: Mutex<Option<HashSet<(VAddr, bool)>>> = Mutex::new(None);

@@ -364,7 +364,8 @@ private final class GameLibrary: ObservableObject {
             )
             TouchHLENativeHost.hideHostWindow()
             TouchHLENativeHost.prepareGameControls(
-                launchOrientation: launchOrientation
+                launchOrientation: launchOrientation,
+                debugInterface: core.debugInterface
             ) { [weak self] in
                 guard let self else { return }
                 let result = EmulatorCore.withRunning(core) {
@@ -523,6 +524,18 @@ private final class GameControlsWindow: UIWindow {
 private final class GameControlsViewController: UIViewController {
     var allowedOrientations: UIInterfaceOrientationMask = .portrait
     var onExit: (() -> Void)?
+    /// The core's debugger entry points, or `nil` when the core has none.
+    var debugInterface: DebugInterface?
+
+    /// Holds the buttons that take touches. The controls window passes touches
+    /// through everywhere outside this view.
+    private(set) lazy var controlsStack: UIStackView = {
+        let stack = UIStackView(arrangedSubviews: [exitButton])
+        stack.axis = .horizontal
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        return stack
+    }()
 
     private(set) lazy var exitButton: UIButton = {
         let button = UIButton(type: .system)
@@ -566,7 +579,36 @@ private final class GameControlsViewController: UIViewController {
         return indicator
     }()
 
+    /// Bit 0 of the core's debug FLAGS word: verbose logging.
+    private static let verboseFlag: UInt32 = 1 << 0
+
+    private lazy var debugButton: UIButton = {
+        let button = UIButton(type: .system)
+        var configuration: UIButton.Configuration
+        if #available(iOS 26.0, *) {
+            configuration = .glass()
+        } else {
+            configuration = .gray()
+        }
+        configuration.cornerStyle = .capsule
+        button.configuration = configuration
+        button.accessibilityLabel = "Debugger"
+        button.accessibilityHint = "Tap to turn verbose logging on or off. Long press to save a debug snapshot."
+        button.addTarget(self, action: #selector(toggleVerboseLogging), for: .touchUpInside)
+
+        let longPress = UILongPressGestureRecognizer(
+            target: self,
+            action: #selector(requestDebugSnapshot(_:))
+        )
+        longPress.minimumPressDuration = 0.6
+        button.addGestureRecognizer(longPress)
+
+        button.translatesAutoresizingMaskIntoConstraints = false
+        return button
+    }()
+
     private var fpsTimer: Timer?
+    private var debugTimer: Timer?
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
         allowedOrientations
@@ -575,11 +617,26 @@ private final class GameControlsViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .clear
-        view.addSubview(exitButton)
 
+        if debugInterface != nil, UserDefaults.standard.bool(forKey: "debugOverlay") {
+            controlsStack.insertArrangedSubview(debugButton, at: 0)
+            NSLayoutConstraint.activate([
+                debugButton.widthAnchor.constraint(equalToConstant: 48),
+                debugButton.heightAnchor.constraint(equalToConstant: 48)
+            ])
+
+            updateDebugButton()
+            let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+                self?.updateDebugButton()
+            }
+            debugTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+
+        view.addSubview(controlsStack)
         NSLayoutConstraint.activate([
-            exitButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
-            exitButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            controlsStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
+            controlsStack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
             exitButton.widthAnchor.constraint(equalToConstant: 48),
             exitButton.heightAnchor.constraint(equalToConstant: 48)
         ])
@@ -588,8 +645,8 @@ private final class GameControlsViewController: UIViewController {
 
         view.addSubview(fpsIndicator)
         NSLayoutConstraint.activate([
-            fpsIndicator.centerYAnchor.constraint(equalTo: exitButton.centerYAnchor),
-            fpsIndicator.trailingAnchor.constraint(equalTo: exitButton.leadingAnchor, constant: -8),
+            fpsIndicator.centerYAnchor.constraint(equalTo: controlsStack.centerYAnchor),
+            fpsIndicator.trailingAnchor.constraint(equalTo: controlsStack.leadingAnchor, constant: -8),
             fpsIndicator.heightAnchor.constraint(equalToConstant: 48)
         ])
 
@@ -603,11 +660,36 @@ private final class GameControlsViewController: UIViewController {
 
     deinit {
         fpsTimer?.invalidate()
+        debugTimer?.invalidate()
     }
 
     @objc private func exitGame() {
         exitButton.isEnabled = false
         onExit?()
+    }
+
+    @objc private func toggleVerboseLogging() {
+        guard let debugInterface else { return }
+        let isVerbose = debugInterface.flags() & Self.verboseFlag != 0
+        debugInterface.setFlags(isVerbose ? 0 : Self.verboseFlag, isVerbose ? Self.verboseFlag : 0)
+        updateDebugButton()
+    }
+
+    @objc private func requestDebugSnapshot(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, let debugInterface else { return }
+        debugInterface.requestSnapshot()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    @objc private func updateDebugButton() {
+        guard let debugInterface else { return }
+        let isVerbose = debugInterface.flags() & Self.verboseFlag != 0
+        debugButton.configuration?.image = UIImage(
+            systemName: isVerbose ? "ladybug.fill" : "ladybug",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 19, weight: .bold)
+        )
+        debugButton.configuration?.baseForegroundColor = isVerbose ? .systemGreen : .label
+        debugButton.accessibilityValue = isVerbose ? "Verbose logging on" : "Verbose logging off"
     }
 
     @objc private func updateFPS() {
@@ -652,10 +734,12 @@ final class TouchHLENativeHost: NSObject {
     @MainActor
     static func prepareGameControls(
         launchOrientation: Int,
+        debugInterface: DebugInterface?,
         completion: @escaping @MainActor () -> Void
     ) {
         shared.presentGameControls(
             launchOrientation: launchOrientation,
+            debugInterface: debugInterface,
             completion: completion
         )
     }
@@ -683,6 +767,7 @@ final class TouchHLENativeHost: NSObject {
     @MainActor
     private func presentGameControls(
         launchOrientation: Int,
+        debugInterface: DebugInterface?,
         completion: @escaping @MainActor () -> Void
     ) {
         guard gameControlsWindow == nil,
@@ -708,13 +793,14 @@ final class TouchHLENativeHost: NSObject {
             launchOrientationMask = .portrait
         }
         viewController.allowedOrientations = launchOrientationMask
+        viewController.debugInterface = debugInterface
         viewController.onExit = { [weak self] in
             self?.returnToLibrary()
         }
 
         controlsWindow.rootViewController = viewController
         viewController.loadViewIfNeeded()
-        controlsWindow.interactiveView = viewController.exitButton
+        controlsWindow.interactiveView = viewController.controlsStack
         controlsWindow.isHidden = false
         gameControlsWindow = controlsWindow
 
@@ -1356,6 +1442,7 @@ private struct CoreChoiceRow: View {
 
 private struct DeveloperToolsView: View {
     @AppStorage("showFPSOverlay") private var showFPSOverlay = false
+    @AppStorage("debugOverlay") private var debugOverlay = false
 
     var body: some View {
         Form {
@@ -1365,6 +1452,14 @@ private struct DeveloperToolsView: View {
                 Text("Performance")
             } footer: {
                 Text("Displays a small frame-rate counter beside the exit button. This is intended for testing and is off by default.")
+            }
+
+            Section {
+                Toggle("Debugger Controls", isOn: $debugOverlay)
+            } header: {
+                Text("Debugging")
+            } footer: {
+                Text("Shows a debugger button beside the exit button in games. Tap it to turn verbose logging on or off; long press it to save a debug snapshot. Turning this on also arms the core's debugger for the next game. This is intended for testing and is off by default.")
             }
         }
         .navigationTitle("Developer Tools")

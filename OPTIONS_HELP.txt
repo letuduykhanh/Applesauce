@@ -311,6 +311,26 @@ Other options:
         they present frames; increasing the limit will not increase their
         framerate, but may make it less consistent.
 
+    --debug-armed
+        Arms the built-in debugger. When a crash, a stall, an undefined
+        instruction, a memory error or a panic happens, touchHLE writes one
+        applesauce_debug_<bundle-id>_<time>_<kind>.txt report to the Documents
+        folder. The report holds registers, backtraces, recent host calls,
+        the image map and the tail of touchHLE_log.txt.
+
+        This can also be set with the TOUCHHLE_DEBUG_ARMED=1 environment
+        variable. When it is off, the debugger costs almost nothing.
+
+    --debug-stall-secs=...
+        Seconds without a presented frame before a stall report is written.
+        Must be a positive whole number. Defaults to 10. Used with --debug-armed.
+
+    --debug-verbose-modules=...
+        Comma-separated module paths (for example touchHLE::dyld) whose
+        verbose log messages are printed while verbose logging is turned on
+        by the iOS debugger button. The default is touchHLE::dyld and
+        touchHLE::objc. Used with --debug-armed.
+
     --force-composition
         Forces presentation of renderbuffer as if no fullscreen EAGL layer is
         present, i.e. renderbuffer will go through the compositor.

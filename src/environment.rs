@@ -260,6 +260,7 @@ impl Environment {
         app_args: Vec<String>,
     ) -> Result<Environment, String> {
         let startup_time = Instant::now();
+        crate::debug::configure(&options);
         let launched_bundle_id = bundle.bundle_identifier().to_owned();
 
         if launched_bundle_id == "at.source.potato.full" {
@@ -1472,6 +1473,7 @@ impl Environment {
                 thread.host_context = Some(curr_host_context);
                 return;
             }
+            crate::debug::service(&self);
 
             if stepping {
                 self.remaining_ticks = None;
@@ -1509,6 +1511,11 @@ impl Environment {
                     echo!("Register state immediately after panic:");
                     env.dump_all_regs();
                     env.stack_trace_all();
+                    if crate::debug::armed() {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            crate::debug::on_fault(&env, crate::debug::FaultKind::Panic);
+                        }));
+                    }
 
                     if env.options.popup_errors {
                         let error_string = if let Some(s) = e.downcast_ref::<&str>() {
@@ -1638,6 +1645,11 @@ impl Environment {
                     echo!("Register state immediately after panic:");
                     self.dump_all_regs();
                     self.stack_trace_all();
+                    if crate::debug::armed() {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            crate::debug::on_fault(&self, crate::debug::FaultKind::Panic);
+                        }));
+                    }
 
                     // Clean up the used host context. The ones inside the env
                     // are cleaned up by the drop handler.
@@ -1714,6 +1726,18 @@ impl Environment {
             // GDB to detect its software breakpoints. For some reason this
             // isn't correct for memory errors however.
             self.cpu.regs_mut()[cpu::Cpu::PC] -= instruction_len;
+        }
+
+        if crate::debug::armed() {
+            match error {
+                cpu::CpuError::UndefinedInstruction => {
+                    crate::debug::on_fault(self, crate::debug::FaultKind::UndefinedInstruction)
+                }
+                cpu::CpuError::MemoryError => {
+                    crate::debug::on_fault(self, crate::debug::FaultKind::MemoryError)
+                }
+                cpu::CpuError::Breakpoint => {}
+            }
         }
 
         if self.gdb_server.is_none() {

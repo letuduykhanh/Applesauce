@@ -50,6 +50,52 @@ pub extern "C" fn touchhle_ios_current_fps() -> f32 {
     touchHLE::host_fps()
 }
 
+/// Sets and clears the verbose-logging bit. Only that bit can change here.
+#[no_mangle]
+pub extern "C" fn touchhle_ios_debug_set_flags(set_mask: u32, clear_mask: u32) {
+    touchHLE::debug_set_flags(set_mask, clear_mask);
+}
+
+/// Returns the debugger flag bits: 1 verbose, 2 armed, 4 snapshot requested,
+/// 8 automatic report written this session.
+#[no_mangle]
+pub extern "C" fn touchhle_ios_debug_flags() -> u32 {
+    touchHLE::debug_flags()
+}
+
+/// Asks for a snapshot report at the next run-loop iteration. Only written
+/// when the debugger is armed.
+#[no_mangle]
+pub extern "C" fn touchhle_ios_debug_request_snapshot() {
+    touchHLE::debug_request_snapshot();
+}
+
+/// Copies the path of the most recent report into `buf` as a NUL-terminated
+/// UTF-8 string, truncated to fit `len` bytes. Returns the full path length in
+/// bytes, excluding the NUL, or 0 when no report exists. A return value of
+/// `len` or more means the path was truncated.
+///
+/// # Safety
+/// `buf` must be valid for writes of `len` bytes, or null.
+#[no_mangle]
+pub unsafe extern "C" fn touchhle_ios_debug_last_report(
+    buf: *mut std::ffi::c_char,
+    len: i32,
+) -> i32 {
+    let Some(path) = touchHLE::debug_last_report() else {
+        return 0;
+    };
+    let bytes = path.to_string_lossy().into_owned().into_bytes();
+    if buf.is_null() || len <= 0 {
+        return bytes.len() as i32;
+    }
+    let len = len as usize;
+    let copied = bytes.len().min(len - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), copied);
+    *buf.add(copied) = 0;
+    bytes.len() as i32
+}
+
 #[no_mangle]
 pub extern "C" fn touchhle_ios_run() -> i32 {
     run_touchhle(vec![String::new()])

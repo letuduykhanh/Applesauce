@@ -25,6 +25,7 @@ impl FpsCounter {
 
     pub fn count_frame(&mut self, label: std::fmt::Arguments<'_>, log_output: bool) {
         self.frames += 1;
+        crate::debug::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let now = Instant::now();
         let duration = now - self.time;
         if duration >= Duration::from_secs(1) {
