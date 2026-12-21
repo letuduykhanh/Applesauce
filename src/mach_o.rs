@@ -42,10 +42,14 @@ pub struct MachO {
     pub dynamic_libraries: Vec<String>,
     /// Metadata related to sections.
     pub sections: Vec<Section>,
-    /// Defined symbols in the binary (both external and local). This is a
+    /// Defined external symbols in the binary. This is a
     /// hashmap so the dynamic linker can look things up quickly. Thumb function
     /// symbols always have the Thumb bit set.
     pub exported_symbols: HashMap<String, u32>,
+    /// Defined non-external symbols (e.g. weak or private-extern C++ members).
+    /// They never satisfy other images' imports, but the app's own leftover
+    /// imports fall back to them (see `Dyld::app_local_symbol`).
+    pub local_symbols: HashMap<String, u32>,
     /// List of addresses and names of external relocations for the dynamic
     /// linker to resolve.
     pub external_relocations: Vec<(u32, String)>,
@@ -363,6 +367,7 @@ impl MachO {
         // Info used for the result
         let mut dynamic_libraries = Vec::new();
         let mut exported_symbols = HashMap::new();
+        let mut local_symbols = HashMap::new();
         let mut indirect_undef_symbols: Vec<Option<String>> = Vec::new();
         let mut external_relocations: Vec<(u32, String)> = Vec::new();
         let mut entry_point_pc: Option<u32> = None;
@@ -526,7 +531,7 @@ impl MachO {
                             }
                             if let Symbol::Defined {
                                 name: Some(name),
-                                external: true,
+                                external,
                                 entry,
                                 desc,
                                 ..
@@ -541,7 +546,11 @@ impl MachO {
                                 } else {
                                     entry
                                 };
-                                exported_symbols.insert(name.to_string(), slide + entry);
+                                if external {
+                                    exported_symbols.insert(name.to_string(), slide + entry);
+                                } else {
+                                    local_symbols.insert(name.to_string(), slide + entry);
+                                }
                             };
                         }
                     }
@@ -892,6 +901,7 @@ impl MachO {
             dynamic_libraries,
             sections,
             exported_symbols,
+            local_symbols,
             external_relocations,
             entry_point_pc,
             entry_point_is_lc_main,

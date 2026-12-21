@@ -396,13 +396,63 @@ fn patch_string_s_construct_null(dylib: &MachO, mem: &mut Mem) {
     );
 }
 
+/// Make the bundled libstdc++'s `std::string` C1 constructor wrappers return
+/// `this` in r0, in place, so calls made inside libstdc++ itself (which never
+/// go through the export thunks) also see `this`.
+///
+/// Apple's clang treats constructors as returning `this`; the GCC-built
+/// libstdc++ 4.2 leaves the character data pointer in r0 for
+/// `string(const char*, alloc)`, and the caller then reads a NULL string out
+/// of it.
+///
+/// The three affected C1 wrappers all look like
+/// `push {r7, lr}; add r7, sp, #0; bl <C2>; pop {r7, pc}`. We rewrite them to
+/// `push {r0, lr}; nop; bl <C2>; pop {r0, pc}`, which keeps the stack 8-byte
+/// aligned, leaves r7 alone, and returns the original `this`. A wrapper that
+/// does not match this exact shape is left untouched.
+fn patch_string_ctors_return_this(dylib: &MachO, mem: &mut Mem) {
+    const SYMS: [&str; 3] = ["__ZNSsC1EPKcRKSaIcE", "__ZNSsC1ERKSs", "__ZNSsC1ERKSsmm"];
+    let mut patched = 0;
+    for sym in SYMS {
+        let Some(&entry_with_thumb_bit) = dylib.exported_symbols.get(sym) else {
+            continue;
+        };
+        if entry_with_thumb_bit & 1 == 0 {
+            continue;
+        }
+        let entry = entry_with_thumb_bit & !1;
+        let rd = |mem: &Mem, off: u32| -> u16 { mem.read(Ptr::<u16, false>::from_bits(entry + off)) };
+        let shape_ok = rd(mem, 0) == 0xb580 // push {r7, lr}
+            && rd(mem, 2) == 0xaf00 // add r7, sp, #0
+            && rd(mem, 4) & 0xf800 == 0xf000 // first half of a 32-bit bl
+            && rd(mem, 6) & 0xd000 == 0xd000
+            && rd(mem, 8) == 0xbd80; // pop {r7, pc}
+        if !shape_ok {
+            log!("Warning: {} in {} has an unexpected shape; not patched.", sym, dylib.name);
+            continue;
+        }
+        mem.write(Ptr::<u16, true>::from_bits(entry), 0xb501u16); // push {r0, lr}
+        mem.write(Ptr::<u16, true>::from_bits(entry + 2), 0xbf00u16); // nop
+        mem.write(Ptr::<u16, true>::from_bits(entry + 8), 0xbd01u16); // pop {r0, pc}
+        patched += 1;
+    }
+    if patched > 0 {
+        log!(
+            "Patched {} libstdc++ std::string constructors in {} to return `this`.",
+            patched,
+            dylib.name
+        );
+    }
+}
+
 /// Make every complete-object constructor (`C1`) and non-deleting destructor
 /// (`D1`, `D2`) exported by the bundled libstdc++ return `this` in r0.
 ///
 /// Apple's clang constructors and destructors return `this` and callers use
 /// r0 afterwards (e.g. `~ofstream` then `r0 + 0x2c` as the virtual `ios_base`);
-/// the bundled GCC-built libstdc++ 4.2 leaves an arbitrary value there. This
-/// covers streams, locale, strings, ... with a small ARM thunk per
+/// the bundled GCC-built libstdc++ 4.2 leaves an arbitrary value there. The
+/// string wrappers are patched in place by [patch_string_ctors_return_this];
+/// this covers the rest (streams, locale, ...) with a small ARM thunk per
 /// export: `push {r0, lr}; ldr r12, [pc, #4]; blx r12; pop {r0, pc}; .word target`.
 /// Only functions with at most four word arguments are affected by the extra
 /// 8 bytes of stack the thunk uses, which holds for constructors in practice.
@@ -645,6 +695,7 @@ impl Dyld {
             if !keeps_real_throw {
                 patch_string_s_construct_null(dylib, mem);
             }
+            patch_string_ctors_return_this(dylib, mem);
         }
     }
 
@@ -1150,6 +1201,7 @@ impl Dyld {
                 .iter()
                 .flat_map(|other_bin| other_bin.exported_symbols.get(name))
                 .next()
+                .or_else(|| bins.first().and_then(|app| app.local_symbols.get(name)))
             {
                 // Often used for C++ RTTI
                 Ptr::from_bits(external_addr)
@@ -1227,6 +1279,10 @@ impl Dyld {
                     mem.write(ptr_ptr, Ptr::from_bits(addr));
                     continue 'ptr_loop;
                 }
+            }
+            if let Some(&addr) = bins.first().and_then(|app| app.local_symbols.get(symbol)) {
+                mem.write(ptr_ptr, Ptr::from_bits(addr));
+                continue 'ptr_loop;
             }
 
             if symbol == "dyld_stub_binder" || symbol == "_dyld_stub_binder" {
@@ -1657,21 +1713,25 @@ impl Dyld {
         // what `do_non_lazy_linking` already does for non-lazy bindings, and
         // matches iOS dyld's behaviour of preferring the app's own linked
         // dylibs over fallback implementations.
-        for dylib in bins.iter() {
-            if let Some(&addr) = dylib.exported_symbols.get(symbol) {
-                let (stub_function_ptr, la_symbol_ptr) =
-                    link_by_restoring_stub(mem, cpu, addr, svc_pc, info.entry_size, pic_offset);
-                log_dbg!(
-                    "Linked {} at {:?}/{:?} to {:#x} from {}",
-                    symbol,
-                    stub_function_ptr,
-                    la_symbol_ptr,
-                    addr,
-                    dylib.name
-                );
-                // Tell the caller it needs to restart execution at svc_pc.
-                return None;
-            }
+        let app_local = bins.first().and_then(|app| app.local_symbols.get(symbol).map(|a| (app, a)));
+        for (dylib, addr) in bins
+            .iter()
+            .filter_map(|d| d.exported_symbols.get(symbol).map(|a| (d, a)))
+            .chain(app_local)
+        {
+            let addr = *addr;
+            let (stub_function_ptr, la_symbol_ptr) =
+                link_by_restoring_stub(mem, cpu, addr, svc_pc, info.entry_size, pic_offset);
+            log_dbg!(
+                "Linked {} at {:?}/{:?} to {:#x} from {}",
+                symbol,
+                stub_function_ptr,
+                la_symbol_ptr,
+                addr,
+                dylib.name
+            );
+            // Tell the caller it needs to restart execution at svc_pc.
+            return None;
         }
 
         if let Some(&(symbol, f)) = search_host_dylibs(|dylib| dylib.function_exports, symbol) {
