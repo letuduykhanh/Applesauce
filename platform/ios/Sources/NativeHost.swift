@@ -1446,7 +1446,6 @@ private struct DeveloperToolsView: View {
     @AppStorage("showFPSOverlay") private var showFPSOverlay = false
     @AppStorage("debugOverlay") private var debugOverlay = false
     @AppStorage("fpsLimit") private var fpsLimit = 60
-    @AppStorage("unlockFrameCap") private var unlockFrameCap = false
 
     var body: some View {
         Form {
@@ -1460,12 +1459,6 @@ private struct DeveloperToolsView: View {
                 Text("Frame Rate")
             } footer: {
                 Text("30 FPS runs cooler and saves battery; 60 FPS is smoother. Applies the next time a game starts.")
-            }
-
-            Section {
-                Toggle("Unlock Game Frame Cap", isOn: $unlockFrameCap)
-            } footer: {
-                Text("Experimental. Some games ask for 30 FPS themselves. Unlocking lets them reach the limit above, but a game that moves a fixed step per frame will run too fast.")
             }
 
             Section {
