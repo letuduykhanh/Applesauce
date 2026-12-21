@@ -62,11 +62,6 @@ pub struct Options {
     /// keep working; enable per app in the options file.
     pub ios_es2_direct_present: bool,
     pub scale_hack: NonZeroU32,
-    /// How far the picture may stretch sideways to fill a screen wider than
-    /// the app's own aspect ratio: 0 = keep the aspect (black bars), 1 = widen
-    /// up to 16:9, 2 = fill the whole screen. Touches follow the same
-    /// viewport, so input stays aligned.
-    pub wide_screen: u8,
     pub deadzone: f32,
     pub analog_stick_tilt_controls: bool,
     pub x_tilt_range: f32,
@@ -155,12 +150,6 @@ impl Default for Options {
             present_rotation_override: None,
             ios_es2_direct_present: false,
             scale_hack: NonZeroU32::new(1).unwrap(),
-            // The iOS host sets TOUCHHLE_WIDE_SCREEN (0, 1 or 2) from its setting.
-            wide_screen: std::env::var("TOUCHHLE_WIDE_SCREEN")
-                .ok()
-                .and_then(|v| v.parse::<u8>().ok())
-                .filter(|&v| v <= 2)
-                .unwrap_or(0),
             analog_stick_tilt_controls: true,
             deadzone: 0.1,
             x_tilt_range: 60.0,

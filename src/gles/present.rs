@@ -80,6 +80,13 @@ impl FpsCounter {
     }
 }
 
+/// Whether the host asked for edge fill (`TOUCHHLE_EDGE_FILL=1`, set by the iOS
+/// app's Screen Width setting). Read once: this runs every frame.
+fn edge_fill_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TOUCHHLE_EDGE_FILL").is_some_and(|v| v == "1"))
+}
+
 /// Present the the latest frame (e.g. the app's splash screen or rendering
 /// output), provided as a texture bound to `GL_TEXTURE_2D`, by drawing it on
 /// the window. It may be rotated, scaled and/or letterboxed as necessary. The
@@ -99,13 +106,28 @@ pub unsafe fn present_frame(
 
     use gles11::types::*;
 
+    // Edge fill: on a screen wider than the app, pillarbox bars sit either
+    // side of the viewport. Draw into the whole window instead and sample the
+    // texture past its left and right edges with clamp-to-edge, so the picture
+    // keeps its true aspect ratio and the bars show its edge pixels. The
+    // viewport handed in stays the picture's region (input and the cursor use it).
+    let edge_fill_k = if edge_fill_enabled() && viewport.0 > 0 && viewport.1 == 0 && viewport.2 > 0 {
+        Some(viewport.2 as f32 / (viewport.2 + 2 * viewport.0) as f32)
+    } else {
+        None
+    };
+
     // Draw the quad
-    gles.Viewport(
-        viewport.0 as _,
-        viewport.1 as _,
-        viewport.2 as _,
-        viewport.3 as _,
-    );
+    if edge_fill_k.is_some() {
+        gles.Viewport(0, 0, (viewport.2 + 2 * viewport.0) as _, viewport.3 as _);
+    } else {
+        gles.Viewport(
+            viewport.0 as _,
+            viewport.1 as _,
+            viewport.2 as _,
+            viewport.3 as _,
+        );
+    }
     gles.ClearColor(0.0, 0.0, 0.0, 1.0);
     gles.Clear(gles11::COLOR_BUFFER_BIT | gles11::DEPTH_BUFFER_BIT | gles11::STENCIL_BUFFER_BIT);
     gles.BindBuffer(gles11::ARRAY_BUFFER, 0);
@@ -126,13 +148,19 @@ pub unsafe fn present_frame(
     ];
     gles.EnableClientState(gles11::VERTEX_ARRAY);
     gles.VertexPointer(2, gles11::FLOAT, 0, vertices.as_ptr() as *const GLvoid);
+    // With edge fill the quad spans the whole window, so its horizontal texture
+    // range reaches past 0..1 by the width of the bars.
+    let (u0, u1) = match edge_fill_k {
+        Some(k) => (0.5 - 0.5 / k, 0.5 + 0.5 / k),
+        None => (0.0, 1.0),
+    };
     let mut tex_coords: [f32; 12] = [
-        0.0, 0.0,
-        0.0, 1.0,
-        1.0, 0.0,
-        1.0, 0.0,
-        0.0, 1.0,
-        1.0, 1.0,
+        u0, 0.0,
+        u0, 1.0,
+        u1, 0.0,
+        u1, 0.0,
+        u0, 1.0,
+        u1, 1.0,
     ];
     #[cfg(target_os = "ios")]
     for coords in tex_coords.chunks_exact_mut(2) {
@@ -173,7 +201,20 @@ pub unsafe fn present_frame(
     gles.LoadIdentity();
     }
     gles.Enable(gles11::TEXTURE_2D);
+    if edge_fill_k.is_some() {
+        gles.TexParameteri(gles11::TEXTURE_2D, gles11::TEXTURE_WRAP_S, gles11::CLAMP_TO_EDGE as _);
+        gles.TexParameteri(gles11::TEXTURE_2D, gles11::TEXTURE_WRAP_T, gles11::CLAMP_TO_EDGE as _);
+    }
     gles.DrawArrays(gles11::TRIANGLES, 0, 6);
+    if edge_fill_k.is_some() {
+        // The cursor below is positioned in the picture's own viewport.
+        gles.Viewport(
+            viewport.0 as _,
+            viewport.1 as _,
+            viewport.2 as _,
+            viewport.3 as _,
+        );
+    }
     // clean this up so we don't need to worry about it in e.g. Core Animation
     gles.LoadIdentity();
 
