@@ -428,6 +428,21 @@ pub(super) fn handle_timer(env: &mut Environment, timer: id) -> Option<Instant> 
         let advance_by_dur = rust_interval
             .checked_mul(advance_by)
             .unwrap_or(rust_interval);
+        // Diagnosis of a game stuck at 30 fps with a 1/60 s display link: log
+        // how late the first fast timer fires are and how far each is advanced.
+        if ns_interval < 0.05 {
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 10 || (400..460).contains(&n) {
+                echo!(
+                    "touchHLE: fast timer {:?} interval {:.4}s fired {} us late, advancing {} interval(s)",
+                    timer,
+                    ns_interval,
+                    overdue_by.as_micros(),
+                    advance_by
+                );
+            }
+        }
         let next_time = due_by
             .checked_add(advance_by_dur)
             .unwrap_or_else(|| Instant::now() + rust_interval);
