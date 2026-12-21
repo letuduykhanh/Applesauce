@@ -9,7 +9,7 @@
 use super::gles11_raw as gles11; // constants and types only
 use super::GLES;
 use crate::matrix::Matrix;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -81,10 +81,19 @@ impl FpsCounter {
 }
 
 /// Whether the host asked for edge fill (`TOUCHHLE_EDGE_FILL=1`, set by the iOS
-/// app's Screen Width setting). Read once: this runs every frame.
+/// app's Fill Side Bars setting). Cached because the draw runs every frame;
+/// [refresh_edge_fill] re-reads it at the start of each game, since the iOS
+/// host process outlives a single game.
+static EDGE_FILL: AtomicBool = AtomicBool::new(false);
+
+pub fn refresh_edge_fill() {
+    let on = std::env::var_os("TOUCHHLE_EDGE_FILL").is_some_and(|v| v == "1");
+    EDGE_FILL.store(on, Ordering::Relaxed);
+    echo!("touchHLE: edge fill is {}", if on { "on" } else { "off" });
+}
+
 fn edge_fill_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("TOUCHHLE_EDGE_FILL").is_some_and(|v| v == "1"))
+    EDGE_FILL.load(Ordering::Relaxed)
 }
 
 /// Present the the latest frame (e.g. the app's splash screen or rendering
@@ -116,6 +125,10 @@ pub unsafe fn present_frame(
     } else {
         None
     };
+
+    if edge_fill_k.is_some() {
+        log_once!("edge fill: drawing the picture across the whole window [this log will only be shown once]");
+    }
 
     // Draw the quad
     if edge_fill_k.is_some() {
