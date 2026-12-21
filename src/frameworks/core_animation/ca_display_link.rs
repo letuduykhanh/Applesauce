@@ -130,7 +130,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     log_dbg!("[(CADisplayLink*){:?} setFrameInterval:{}]", this, frameInterval);
     // Apple docs state the value must be >= 1; clamp to keep guests alive
     // rather than raising NSInvalidArgumentException.
-    let safe_interval = frameInterval.max(1);
+    //
+    // Experimental: the iOS host's "Unlock Game Frame Cap" setting ignores a
+    // request for fewer than 60 notifications a second. A game that advances
+    // its simulation by a fixed step per frame will then run too fast.
+    let unlock = std::env::var_os("TOUCHHLE_UNLOCK_FRAME_CAP").is_some_and(|v| v == "1");
+    let safe_interval = if unlock { 1 } else { frameInterval.max(1) };
+    echo!(
+        "touchHLE: CADisplayLink setFrameInterval:{} -> using {} (unlock frame cap {})",
+        frameInterval,
+        safe_interval,
+        if unlock { "on" } else { "off" }
+    );
     env.objc.borrow_mut::<CADisplayLinkHostObject>(this).frame_interval = safe_interval;
     let interval = safe_interval as f64 / 60.0;
 

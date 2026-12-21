@@ -126,6 +126,12 @@ final class EmulatorCore {
         // Frame-rate cap: 30 saves heat and battery, 60 is the device rate.
         let fpsLimit = UserDefaults.standard.integer(forKey: "fpsLimit")
         setenv("TOUCHHLE_FPS_LIMIT", fpsLimit == 30 ? "30" : "60", 1)
+        // Experimental: lets a game that asks for 30 fps run at the 60 fps limit.
+        setenv(
+            "TOUCHHLE_UNLOCK_FRAME_CAP",
+            UserDefaults.standard.bool(forKey: "unlockFrameCap") ? "1" : "0",
+            1
+        )
         // Time-split profiler (src/profile.rs): logs a [PROF] line every 5 s.
         setenv("TOUCHHLE_PROFILE", "1", 1)
         defer { running = nil }
