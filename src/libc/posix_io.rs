@@ -232,6 +232,12 @@ pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> Fil
         return -1;
     }
 
+    log_dbg!(
+        "[DIAG] open({:?}, {:#x})",
+        String::from_utf8_lossy(env.mem.cstr_at(path)),
+        flags
+    );
+
     let mut needs_flush = false;
     let mut options = GuestOpenOptions::new();
     match flags & O_ACCMODE {
@@ -381,6 +387,7 @@ pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> Fil
     if res != -1 && (flags & O_SHLOCK) != 0 {
         flock(env, res, LOCK_SH);
     }
+    diag_note_open(&format!("{:?}", actual_path_string));
     log_dbg!(
         "open({:?} {:?}, {:#x}) => {:?}",
         path,
@@ -418,6 +425,9 @@ pub fn read(
         Ok(bytes_read) => {
             if bytes_read == 0 && size != 0 {
                 file.reached_eof = true;
+            }
+            if size > 1 || bytes_read == 0 {
+                log_dbg!("[DIAG] read(fd {:?}, size {:#x}) => {:#x}", fd, size, bytes_read);
             }
             // ИСПРАВЛЕНИЕ 3: не выдавать Warning при нормальном EOF (bytes_read
             // == 0).
@@ -1463,4 +1473,17 @@ fn release_range_from_locks(locks: &mut Vec<LockRange>, release: &LockRange) {
         }
     }
     *locks = new_locks;
+}
+
+pub static DIAG_OPENS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static DIAG_LAST_OPEN: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn diag_note_open(path: &str) {
+    let n = DIAG_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= 640 {
+        log!("[DIAG-O2] open #{} {}", n, path.rsplit("Warlords.app/").next().unwrap_or(path));
+    }
+    if let Ok(mut g) = DIAG_LAST_OPEN.lock() {
+        *g = path.to_string();
+    }
 }

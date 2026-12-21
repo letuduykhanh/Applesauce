@@ -48,6 +48,7 @@ fn mmap(
 
     // TODO: use vm_allocate() instead
     let ptr = env.mem.calloc(len);
+    crate::libc::stdlib::diag_watch(env, "mmap", ptr.to_bits(), len);
 
     if (flags & MAP_ANON) != 0 {
         assert!(ptr.to_bits() & PAGE_SIZE_ALIGN_MASK == 0);

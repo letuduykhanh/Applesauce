@@ -303,6 +303,10 @@ pub const PAGE_SIZE: GuestUSize = 4096;
 pub const PAGE_SIZE_ALIGN_MASK: GuestUSize = 0xfff;
 
 /// The type that owns the guest memory and provides accessors for it.
+/// Blocks at least this large are always zeroed on free, even when the game
+/// asked for zero-on-alloc, so huge allocations are not touched twice.
+const ZERO_ON_ALLOC_LIMIT: GuestUSize = 0x10_0000;
+
 pub struct Mem {
     /// This array is 4GiB in size so that it can cover the entire 32-bit
     /// virtual address space, but it should not use that much physical memory,
@@ -505,6 +509,10 @@ impl Mem {
             return;
         }
         set.insert(key);
+        if set.len() == 1 {
+            // DIAG: show which host call made the first null-page access.
+            crate::dyld::diag_dump_calls();
+        }
         let op_type = if is_write { "WRITE" } else { "READ" };
         // Provide helpful context: small offsets are typically field accesses
         // on a nil Objective-C object pointer (nil + ivar offset). This is
@@ -857,8 +865,14 @@ impl Mem {
     /// Allocate `size` bytes.
     pub fn alloc(&mut self, size: GuestUSize) -> MutVoidPtr {
         let ptr = Ptr::from_bits(self.allocator.alloc(size));
-        if !self.zero_memory_on_free {
+        if !self.zero_memory_on_free && size < ZERO_ON_ALLOC_LIMIT {
             self.bytes_at_mut(ptr.cast(), size).fill(0);
+        }
+        {
+            let base = ptr.to_bits();
+            if base <= 0x3747f000 && 0x3747f000 < base.saturating_add(size) {
+                log!("[DIAG-W] Mem::alloc base={:#x} size={:#x}", base, size);
+            }
         }
 
         log_dbg!("Allocated {:?} ({:#x} bytes)", ptr, size);
@@ -932,7 +946,14 @@ impl Mem {
             return;
         }
         let size = self.allocator.free(addr);
-        if self.zero_memory_on_free {
+        if addr <= 0x3747f000 && 0x3747f000 < addr.saturating_add(size) {
+            let off = (0x3747f000 - addr) as usize;
+            let word = u32::from_le_bytes(
+                self.bytes_at(ptr.cast::<u8>().cast_const(), size)[off..off + 4].try_into().unwrap(),
+            );
+            log!("[DIAG-W] Mem::free base={:#x} size={:#x} word@W={:#x}", addr, size, word);
+        }
+        if self.zero_memory_on_free || size >= ZERO_ON_ALLOC_LIMIT {
             self.bytes_at_mut(ptr.cast(), size).fill(0);
         }
 

@@ -526,11 +526,15 @@ impl MachO {
                             }
                             if let Symbol::Defined {
                                 name: Some(name),
+                                external: true,
                                 entry,
                                 desc,
                                 ..
                             } = symbol
                             {
+                                // Only external symbols may satisfy other images' imports. A
+                                // private (non-external) copy of a library inside the app, e.g.
+                                // a bundled zlib, must not shadow the real dylib's exports.
                                 let entry: u32 = entry.try_into().unwrap();
                                 let entry = if desc & N_ARM_THUMB_DEF != 0 {
                                     entry | GuestFunction::THUMB_BIT

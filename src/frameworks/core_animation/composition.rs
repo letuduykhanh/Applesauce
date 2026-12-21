@@ -419,8 +419,76 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         let _ = gles.GetError();
     }
 
+    // On iOS the visible on-screen view belongs to the guest's GL context, not
+    // the internal one, so read the composited frame back and present it
+    // through the guest context (see `present_pixels_via_guest_context`).
+    // [DIAG] The same readback feeds the diagnostic logs below.
+    let diag_n = {
+        static DIAG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    };
+    let want_diag = diag_n < 5 || diag_n % 600 == 0;
+    let mut frame_pixels: Vec<u8> = Vec::new();
+    if cfg!(target_os = "ios") || want_diag {
+        let size = (fb_width as usize) * (fb_height as usize) * 4;
+        frame_pixels = vec![0u8; size];
+        unsafe {
+            gles.Finish();
+            gles.ReadPixels(
+                0,
+                0,
+                fb_width as _,
+                fb_height as _,
+                gles11::RGBA,
+                gles11::UNSIGNED_BYTE,
+                frame_pixels.as_mut_ptr() as *mut _,
+            );
+        }
+        if want_diag {
+            let nonzero = frame_pixels.iter().filter(|&&b| b != 0).count();
+            let mid = (size / 2) & !3;
+            log!(
+                "[DIAG] compositor #{}: composited {}x{}, nonzero bytes {}, centre px {:?}, host_framebuffer {}, viewport {:?}",
+                diag_n, fb_width, fb_height, nonzero, &frame_pixels[mid..mid + 4], host_framebuffer, present_frame_args.0
+            );
+            if diag_n == 600 || diag_n == 1800 {
+                crate::paths::diag_save_frame(
+                    &format!("diag_composited_{}.bmp", diag_n),
+                    fb_width,
+                    fb_height,
+                    &frame_pixels,
+                );
+            }
+        }
+    }
+
+    std::mem::drop(gles);
+    if cfg!(target_os = "ios") {
+        let presented = crate::frameworks::opengles::present_pixels_via_guest_context(
+            env,
+            &frame_pixels,
+            fb_width,
+            fb_height,
+            present_frame_args.0,
+            present_frame_args.1,
+            present_frame_args.2,
+        );
+        if presented {
+            if want_diag {
+                log!("[DIAG] compositor #{}: presented via guest GL context", diag_n);
+            }
+            animation_state.update_started_and_finished_animations(env);
+            return new_recomposite_next;
+        }
+        if want_diag {
+            log!("[DIAG] compositor #{}: no guest GL context, using internal present", diag_n);
+        }
+    }
+
     // Present our rendered frame (bound to TEXTURE_2D). This copies it to the
     // host window framebuffer, so we need to unbind our internal framebuffer.
+    let window = env.window.as_mut().unwrap();
+    let mut gles = window.make_internal_gl_ctx_current();
     unsafe {
         gles.BindTexture(gles11::TEXTURE_2D, texture);
         gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, host_framebuffer);
@@ -732,6 +800,24 @@ unsafe fn composite_layer_recursive(
         env.objc
             .borrow_mut::<CALayerHostObject>(layer)
             .gles_texture_is_up_to_date = true;
+    }
+
+    {
+        static DIAG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if need_texture && n < 40 {
+            let pp = host_obj.presented_pixels.as_ref().map(|(_, w, h)| (*w, *h));
+            log!(
+                "[DIAG] layer {:?}: bounds {:?}, opacity {}, opaque {}, presented_pixels {:?}, has_contents {}, has_cg_context {}",
+                layer,
+                host_obj.bounds,
+                opacity,
+                host_obj.opaque,
+                pp,
+                host_obj.contents != nil,
+                host_obj.cg_context.is_some()
+            );
+        }
     }
 
     // Draw texture, if any

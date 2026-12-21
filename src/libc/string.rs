@@ -128,6 +128,9 @@ fn memcpy(
     src: ConstVoidPtr,
     size: GuestUSize,
 ) -> MutVoidPtr {
+    if src.is_null() && size > 0 {
+        crate::libc::stdlib::diag_guest_site(env, "memcpy from NULL");
+    }
     GenericChar::<u8>::memcpy(env, dest.cast(), src.cast(), size, GuestUSize::MAX).cast()
 }
 fn __memcpy_chk(
@@ -145,6 +148,9 @@ fn memmove(
     src: ConstVoidPtr,
     size: GuestUSize,
 ) -> MutVoidPtr {
+    if src.is_null() && size > 0 {
+        crate::libc::stdlib::diag_guest_site(env, "memmove from NULL");
+    }
     GenericChar::<u8>::memmove(env, dest.cast(), src.cast(), size, GuestUSize::MAX).cast()
 }
 fn __memmove_chk(

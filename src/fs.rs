@@ -595,16 +595,12 @@ impl Seek for GuestFile {
             GuestFile::IpaBundleFile(file) => file.seek(pos),
             GuestFile::ResourceFile(file) => file.get().seek(pos),
             GuestFile::Directory => {
-                // Note: directories as supposed to be seekable on iOS!
-                // https://stackoverflow.com/questions/65911066/what-does-lseek-mean-for-a-directory-file-descriptor
-                // As far as I can (f)tell, apps are really not using that
-                // properly and returning -1 on fseek/ftell is fine.
-                // TODO: implement seeking properly and return "cookie" values
-                log!("Warning: Seeking a directory as a guest file!");
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::IsADirectory,
-                    "Attempt to seek a directory as a guest file",
-                ))
+                // Directories are seekable on iOS: lseek succeeds and returns
+                // a cookie. Return 0 so apps that probe the size (fseek/ftell
+                // on a path that turns out to be a directory) see an empty
+                // file instead of -1.
+                log!("Warning: Seeking a directory as a guest file (returning 0)!");
+                Ok(0)
             }
             GuestFile::Socket => Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,

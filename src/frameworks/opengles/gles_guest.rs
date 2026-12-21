@@ -1364,7 +1364,46 @@ unsafe fn guard_client_vertex_arrays(gles: &mut dyn GLES, mem: &Mem) -> Vec<GLui
     disabled
 }
 
+pub static DIAG_DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static DIAG_CLEARS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static DIAG_FBBINDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static DIAG_LASTFB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static DIAG_LOG_DRAWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static DIAG_STATE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static DIAG_WORLD_AT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static DIAG_LASTTEX:std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Diagnostic: log host GL state that can make draws invisible. Once per armed frame.
+fn diag_log_gl_state(env: &mut Environment) {
+    if DIAG_STATE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        let mut vp = [0i32; 4];
+        let mut sc = [0i32; 4];
+        let mut cm = [0u8; 4];
+        let (mut fb, mut rb, mut df, mut dm) = (0i32, 0i32, 0i32, 0u8);
+        gles.GetIntegerv(gles11::VIEWPORT, vp.as_mut_ptr());
+        gles.GetIntegerv(gles11::SCISSOR_BOX, sc.as_mut_ptr());
+        gles.GetBooleanv(gles11::COLOR_WRITEMASK, cm.as_mut_ptr());
+        gles.GetIntegerv(gles11::FRAMEBUFFER_BINDING_OES, &mut fb);
+        gles.GetIntegerv(gles11::RENDERBUFFER_BINDING_OES, &mut rb);
+        gles.GetIntegerv(gles11::DEPTH_FUNC, &mut df);
+        gles.GetBooleanv(gles11::DEPTH_WRITEMASK, &mut dm);
+        log!("[DIAG-D] state viewport={:?} scissor={:?} scissor_on={} colormask={:?} fb={} rb={} depth_on={} depthfunc={:#x} depthmask={} blend={} cull={}",
+             vp, sc, gles.IsEnabled(gles11::SCISSOR_TEST), cm, fb, rb,
+             gles.IsEnabled(gles11::DEPTH_TEST), df, dm,
+             gles.IsEnabled(gles11::BLEND), gles.IsEnabled(gles11::CULL_FACE));
+    });
+}
 fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsizei) {
+    DIAG_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if DIAG_LOG_DRAWS.load(std::sync::atomic::Ordering::Relaxed) {
+        diag_log_gl_state(env);
+        log!("[DIAG-D] arrays mode={:#x} count={} tex={} fb={}", mode, count,
+             DIAG_LASTTEX.load(std::sync::atomic::Ordering::Relaxed),
+             DIAG_LASTFB.load(std::sync::atomic::Ordering::Relaxed));
+    }
     {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         static SEEN: AtomicBool = AtomicBool::new(false);
@@ -1421,6 +1460,13 @@ fn glDrawElements(
     type_: GLenum,
     indices: ConstVoidPtr,
 ) {
+    DIAG_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if DIAG_LOG_DRAWS.load(std::sync::atomic::Ordering::Relaxed) {
+        diag_log_gl_state(env);
+        log!("[DIAG-D] elements mode={:#x} count={} tex={} fb={}", mode, count,
+             DIAG_LASTTEX.load(std::sync::atomic::Ordering::Relaxed),
+             DIAG_LASTFB.load(std::sync::atomic::Ordering::Relaxed));
+    }
     {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         static SEEN: AtomicBool = AtomicBool::new(false);
@@ -1479,6 +1525,7 @@ fn glDrawElements(
 }
 
 fn glClear(env: &mut Environment, mask: GLbitfield) {
+    DIAG_CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     {
         use std::sync::atomic::{AtomicBool, Ordering};
         static SEEN: AtomicBool = AtomicBool::new(false);
@@ -1755,6 +1802,7 @@ fn glIsTexture(env: &mut Environment, texture: GLuint) -> GLboolean {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.IsTexture(texture) })
 }
 fn glBindTexture(env: &mut Environment, target: GLenum, texture: GLuint) {
+    DIAG_LASTTEX.store(texture, std::sync::atomic::Ordering::Relaxed);
     if trace_potatogold_render() {
         use std::sync::atomic::{AtomicU32, Ordering};
         static COUNT: AtomicU32 = AtomicU32::new(0);
@@ -2345,9 +2393,23 @@ fn glGenFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: MutPtr<
     with_ctx_and_mem(env, |gles, mem| {
         let n_usize: GuestUSize = n.try_into().unwrap();
         let framebuffers = mem.ptr_at_mut(framebuffers, n_usize);
-        unsafe { gles.GenFramebuffersOES(n, framebuffers) }
+        unsafe { gles.GenFramebuffersOES(n, framebuffers) };
+        if n > 0 {
+            // The first framebuffer a guest creates is its window framebuffer.
+            let first = unsafe { *framebuffers };
+            let _ = GUEST_WINDOW_FB.compare_exchange(
+                0,
+                first,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
     })
 }
+/// Host name of the first framebuffer the guest generated (its window framebuffer).
+/// Guests such as Ogre on iOS bind framebuffer name 1 for the screen, because on a real
+/// device the window framebuffer is always 1; here name 1 belongs to the host window.
+static GUEST_WINDOW_FB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 fn glGenRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: MutPtr<GLuint>) {
     if env
         .framework_state
@@ -2378,6 +2440,10 @@ fn glIsRenderbufferOES(env: &mut Environment, renderbuffer: GLuint) -> GLboolean
     })
 }
 fn glBindFramebufferOES(env: &mut Environment, target: GLenum, framebuffer: GLuint) {
+    let window_fb = GUEST_WINDOW_FB.load(std::sync::atomic::Ordering::Relaxed);
+    let framebuffer = if framebuffer == 1 && window_fb > 1 { window_fb } else { framebuffer };
+    DIAG_FBBINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DIAG_LASTFB.store(framebuffer, std::sync::atomic::Ordering::Relaxed);
     let thread = env.current_thread;
     env.framework_state
         .opengles

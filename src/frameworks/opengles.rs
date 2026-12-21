@@ -9,7 +9,8 @@
 //! surface. See [crate::gles] for other uses and a discussion of the broader
 //! topic.
 
-mod eagl;
+pub mod eagl;
+pub use eagl::present_pixels_via_guest_context;
 mod gles_guest;
 
 use touchHLE_gl_bindings::gles11::types::{GLenum, GLint, GLsizei, GLuint};

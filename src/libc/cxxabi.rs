@@ -9,7 +9,7 @@
 //! - [Itanium C++ ABI specification](https://itanium-cxx-abi.github.io/cxx-abi/abi.html)
 //! - [SjLj-style exception unwinding overview](https://gcc.gnu.org/wiki/SjLjEH)
 
-use crate::abi::{GuestFunction, FRAME_POINTER};
+use crate::abi::{CallFromHost, GuestFunction, FRAME_POINTER};
 use crate::cpu::Cpu;
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::mem::{ConstPtr, ConstVoidPtr, GuestUSize, MutPtr, MutVoidPtr, Ptr};
@@ -340,18 +340,269 @@ fn __dynamic_cast(
 // are no-ops. `_Unwind_SjLj_RaiseException` and `_Unwind_SjLj_Resume`
 // fall through to the same frame-pointer bypass as __cxa_throw.
 
-#[allow(non_snake_case)]
-fn _Unwind_SjLj_Register(_env: &mut Environment, _jmpbuf: MutVoidPtr) {}
+// A function context ("fc") is the guest-built record of one SjLj frame:
+//   +0 prev, +4 call_site, +8 data[4], +24 personality, +28 lsda,
+//   +32 jbuf[0]=fp, +36 jbuf[1]=resume pc, +40 jbuf[2]=sp
+// `_Unwind_SjLj_Register` pushes it on a per-thread chain; the personality
+// routine of each frame decides whether it catches or cleans up. The
+// `_Unwind_Context` handed to personalities is a pointer to a cell that
+// holds the fc address, so the accessors below can resolve it.
+
+const FC_CALL_SITE: u32 = 4;
+const FC_DATA: u32 = 8;
+const FC_PERSONALITY: u32 = 24;
+const FC_LSDA: u32 = 28;
+const FC_JBUF: u32 = 32;
+const EXC_PRIVATE_1: u32 = 12;
+const EXC_PRIVATE_2: u32 = 16;
+const EXC_CLEANUP: u32 = 8;
+
+const URC_FATAL_PHASE2_ERROR: u32 = 2;
+const URC_FATAL_PHASE1_ERROR: u32 = 3;
+const URC_END_OF_STACK: u32 = 5;
+const URC_HANDLER_FOUND: u32 = 6;
+const URC_INSTALL_CONTEXT: u32 = 7;
+const URC_CONTINUE_UNWIND: u32 = 8;
+const UA_SEARCH_PHASE: u32 = 1;
+const UA_CLEANUP_PHASE: u32 = 2;
+const UA_HANDLER_FRAME: u32 = 4;
+
+static SJLJ_HEADS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+static SJLJ_CONTEXT_CELL: Mutex<u32> = Mutex::new(0);
+
+fn sjlj_head(thread: usize) -> u32 {
+    let heads = SJLJ_HEADS.lock().unwrap();
+    heads.iter().find(|(t, _)| *t == thread).map_or(0, |(_, h)| *h)
+}
+
+fn set_sjlj_head(thread: usize, fc: u32) {
+    let mut heads = SJLJ_HEADS.lock().unwrap();
+    if let Some(entry) = heads.iter_mut().find(|(t, _)| *t == thread) {
+        entry.1 = fc;
+    } else {
+        heads.push((thread, fc));
+    }
+}
+
+fn read_word(env: &Environment, addr: u32) -> u32 {
+    env.mem.read(ConstPtr::<u32>::from_bits(addr))
+}
+
+fn write_word(env: &mut Environment, addr: u32, value: u32) {
+    env.mem.write(MutPtr::<u32>::from_bits(addr), value);
+}
+
+/// A chain entry is trusted only when it lies on the current thread's stack
+/// and sits above (at a higher address than) the frame before it. Frames
+/// skipped by `longjmp` or by the frame-pointer bypass leave stale entries;
+/// this keeps them from being followed.
+fn valid_fc(env: &Environment, fc: u32, below: u32) -> bool {
+    if fc == 0 || fc & 3 != 0 || fc <= below {
+        return false;
+    }
+    match env.threads.get(env.current_thread).and_then(|t| t.stack.clone()) {
+        Some(range) => range.contains(&fc) && range.contains(&(fc + FC_JBUF + 12)),
+        None => true,
+    }
+}
+
+fn call_personality(env: &mut Environment, fc: u32, actions: u32, exc: u32) -> u32 {
+    let personality = read_word(env, fc + FC_PERSONALITY);
+    let class: u64 = {
+        let lo = read_word(env, exc) as u64;
+        let hi = read_word(env, exc + 4) as u64;
+        lo | (hi << 32)
+    };
+    let cell = {
+        let mut cell = SJLJ_CONTEXT_CELL.lock().unwrap();
+        if *cell == 0 {
+            let block: MutVoidPtr = env.mem.alloc(16);
+            *cell = block.to_bits();
+        }
+        *cell
+    };
+    write_word(env, cell, fc);
+    GuestFunction::from_addr_with_thumb_bit(personality).call_from_host(
+        env,
+        (1u32, actions, class, exc, cell),
+    )
+}
+
+/// Phase 2: run cleanups from the chain head and jump into the first landing
+/// pad the personality installs. Returns only if unwinding fails.
+fn sjlj_phase2(env: &mut Environment, exc: u32) -> u32 {
+    let thread = env.current_thread;
+    let handler = read_word(env, exc + EXC_PRIVATE_2);
+    for _ in 0..4096 {
+        let fc = sjlj_head(thread);
+        if !valid_fc(env, fc, 0) {
+            return URC_END_OF_STACK;
+        }
+        if read_word(env, fc + FC_PERSONALITY) != 0 {
+            let actions = UA_CLEANUP_PHASE | if fc == handler { UA_HANDLER_FRAME } else { 0 };
+            match call_personality(env, fc, actions, exc) {
+                URC_INSTALL_CONTEXT => {
+                    let fp = read_word(env, fc + FC_JBUF);
+                    let pc = read_word(env, fc + FC_JBUF + 4);
+                    let sp = read_word(env, fc + FC_JBUF + 8);
+                    log_dbg!("SjLj landing: fc={:#x} pc={:#x} sp={:#x} fp={:#x}", fc, pc, sp, fp);
+                    let regs = env.cpu.regs_mut();
+                    regs[FRAME_POINTER] = fp;
+                    regs[Cpu::SP] = sp;
+                    env.cpu.branch(GuestFunction::from_addr_with_thumb_bit(pc));
+                    return 0;
+                }
+                URC_CONTINUE_UNWIND => {}
+                _ => return URC_FATAL_PHASE2_ERROR,
+            }
+        }
+        // Pop the frame we are unwinding through.
+        let prev = read_word(env, fc);
+        set_sjlj_head(thread, prev);
+    }
+    URC_FATAL_PHASE2_ERROR
+}
+
+/// Two-phase raise. Returns `None` after jumping into a landing pad, or
+/// `Some(code)` when no handler took the exception.
+fn sjlj_raise(env: &mut Environment, exc: u32) -> Option<u32> {
+    let thread = env.current_thread;
+    let mut fc = sjlj_head(thread);
+    let mut last = 0;
+    let mut handler = 0;
+    while valid_fc(env, fc, last) {
+        if read_word(env, fc + FC_PERSONALITY) != 0 {
+            match call_personality(env, fc, UA_SEARCH_PHASE, exc) {
+                URC_HANDLER_FOUND => {
+                    handler = fc;
+                    break;
+                }
+                URC_CONTINUE_UNWIND => {}
+                _ => return Some(URC_FATAL_PHASE1_ERROR),
+            }
+        }
+        last = fc;
+        fc = read_word(env, fc);
+    }
+    if handler == 0 {
+        return Some(URC_END_OF_STACK);
+    }
+    write_word(env, exc + EXC_PRIVATE_1, 0);
+    write_word(env, exc + EXC_PRIVATE_2, handler);
+    match sjlj_phase2(env, exc) {
+        0 => None,
+        code => Some(code),
+    }
+}
 
 #[allow(non_snake_case)]
-fn _Unwind_SjLj_Unregister(_env: &mut Environment, _jmpbuf: MutVoidPtr) {}
+fn _Unwind_SjLj_Register(env: &mut Environment, fc: MutVoidPtr) {
+    let thread = env.current_thread;
+    let head = sjlj_head(thread);
+    write_word(env, fc.to_bits(), head);
+    set_sjlj_head(thread, fc.to_bits());
+}
 
 #[allow(non_snake_case)]
-fn _Unwind_SjLj_RaiseException(env: &mut Environment, _exc: MutVoidPtr) -> i32 {
+fn _Unwind_SjLj_Unregister(env: &mut Environment, fc: MutVoidPtr) {
+    let prev = read_word(env, fc.to_bits());
+    set_sjlj_head(env.current_thread, prev);
+}
+
+#[allow(non_snake_case)]
+fn _Unwind_GetLanguageSpecificData(env: &mut Environment, ctx: ConstPtr<u32>) -> u32 {
+    let fc = read_word(env, ctx.to_bits());
+    read_word(env, fc + FC_LSDA)
+}
+
+#[allow(non_snake_case)]
+fn _Unwind_GetRegionStart(_env: &mut Environment, _ctx: ConstPtr<u32>) -> u32 {
+    0
+}
+
+#[allow(non_snake_case)]
+fn _Unwind_GetIP(env: &mut Environment, ctx: ConstPtr<u32>) -> u32 {
+    let fc = read_word(env, ctx.to_bits());
+    read_word(env, fc + FC_CALL_SITE) + 1
+}
+
+#[allow(non_snake_case)]
+fn _Unwind_GetIPInfo(env: &mut Environment, ctx: ConstPtr<u32>, ip_before: MutPtr<i32>) -> u32 {
+    env.mem.write(ip_before, 0);
+    _Unwind_GetIP(env, ctx)
+}
+
+#[allow(non_snake_case)]
+fn _Unwind_SetIP(env: &mut Environment, ctx: ConstPtr<u32>, value: u32) {
+    let fc = read_word(env, ctx.to_bits());
+    write_word(env, fc + FC_CALL_SITE, value.wrapping_sub(1));
+}
+
+#[allow(non_snake_case)]
+fn _Unwind_GetGR(env: &mut Environment, ctx: ConstPtr<u32>, index: i32) -> u32 {
+    let fc = read_word(env, ctx.to_bits());
+    read_word(env, fc + FC_DATA + 4 * (index as u32 & 3))
+}
+
+#[allow(non_snake_case)]
+fn _Unwind_SetGR(env: &mut Environment, ctx: ConstPtr<u32>, index: i32, value: u32) {
+    let fc = read_word(env, ctx.to_bits());
+    write_word(env, fc + FC_DATA + 4 * (index as u32 & 3), value);
+}
+
+#[allow(non_snake_case)]
+fn _Unwind_GetCFA(_env: &mut Environment, _ctx: ConstPtr<u32>) -> u32 {
+    0
+}
+
+#[allow(non_snake_case)]
+fn _Unwind_GetDataRelBase(_env: &mut Environment, _ctx: ConstPtr<u32>) -> u32 {
+    0
+}
+
+#[allow(non_snake_case)]
+fn _Unwind_GetTextRelBase(_env: &mut Environment, _ctx: ConstPtr<u32>) -> u32 {
+    0
+}
+
+#[allow(non_snake_case)]
+fn _Unwind_DeleteException(env: &mut Environment, exc: MutVoidPtr) {
+    let cleanup = read_word(env, exc.to_bits() + EXC_CLEANUP);
+    if cleanup != 0 {
+        // _URC_FOREIGN_EXCEPTION_CAUGHT
+        let _: () = GuestFunction::from_addr_with_thumb_bit(cleanup)
+            .call_from_host(env, (1u32, exc.to_bits()));
+    }
+}
+
+#[allow(non_snake_case)]
+fn _Unwind_SjLj_RaiseException(env: &mut Environment, exc: MutVoidPtr) -> i32 {
     // Break runaway exception loops (e.g. `operator new` retrying a refused
     // huge allocation and re-throwing bad_alloc every iteration). Key on the
     // throwing call site (LR) so unrelated throws don't share a counter.
     let site = env.cpu.regs()[Cpu::LR];
+    {
+        // DIAG: find the thrown type name. Scan the words before the unwind header for a
+        // pointer to a type_info whose name field points at a mangled type name.
+        let base = exc.to_bits();
+        for i in 1..=24u32 {
+            let a = base.wrapping_sub(i * 4);
+            let w: u32 = env.mem.read(MutPtr::<u32>::from_bits(a));
+            if w < 0x1000 || w >= 0x4000_0000 || w & 3 != 0 {
+                continue;
+            }
+            let np: u32 = env.mem.read(MutPtr::<u32>::from_bits(w + 4));
+            if np < 0x1000 || np >= 0x4000_0000 {
+                continue;
+            }
+            if let Ok(s) = env.mem.cstr_at_utf8(ConstPtr::<u8>::from_bits(np)) {
+                if !s.is_empty() && s.len() < 120 && s.chars().all(|c| c.is_ascii_graphic()) {
+                    log!("[DIAG-EXC] raise site={:#x} exc={:#x} word[-{}]={:#x} type name {:?}", site, base, i, w, s);
+                    break;
+                }
+            }
+        }
+    }
     let count = note_exception_throw(&format!("sjlj:{:#x}", site));
     if count <= 3 || count.is_multiple_of(64) {
         log!(
@@ -371,6 +622,23 @@ fn _Unwind_SjLj_RaiseException(env: &mut Environment, _exc: MutVoidPtr) -> i32 {
         // _URC_FATAL_PHASE1_ERROR
         return 3;
     }
+    match sjlj_raise(env, exc.to_bits()) {
+        None => {
+            if count <= 3 {
+                log!("_Unwind_SjLj_RaiseException — unwound into a landing pad (site={:#x})", site);
+            }
+            return 0;
+        }
+        Some(code) => {
+            crate::libc::stdlib::diag_heap_scan(env);
+            log!(
+            "_Unwind_SjLj_RaiseException — real unwind failed (code {}, site={:#x}); \
+             falling back to the frame-pointer bypass",
+            code,
+            site
+        );
+        }
+    }
     if !unwind_to_app_frame(env) {
         log!(
             "Warning: _Unwind_SjLj_RaiseException with no recoverable frame; \
@@ -383,8 +651,11 @@ fn _Unwind_SjLj_RaiseException(env: &mut Environment, _exc: MutVoidPtr) -> i32 {
 }
 
 #[allow(non_snake_case)]
-fn _Unwind_SjLj_Resume(env: &mut Environment, _exc: MutVoidPtr) {
-    log!("_Unwind_SjLj_Resume — bypassing");
+fn _Unwind_SjLj_Resume(env: &mut Environment, exc: MutVoidPtr) {
+    match sjlj_phase2(env, exc.to_bits()) {
+        0 => return,
+        code => log!("_Unwind_SjLj_Resume — phase 2 failed (code {}); bypassing", code),
+    }
     if !unwind_to_app_frame(env) {
         log!(
             "Warning: _Unwind_SjLj_Resume with no recoverable frame; returning \
@@ -394,7 +665,14 @@ fn _Unwind_SjLj_Resume(env: &mut Environment, _exc: MutVoidPtr) {
 }
 
 #[allow(non_snake_case)]
-fn _Unwind_SjLj_Resume_or_Rethrow(env: &mut Environment, _exc: MutVoidPtr) -> i32 {
+fn _Unwind_SjLj_Resume_or_Rethrow(env: &mut Environment, exc: MutVoidPtr) -> i32 {
+    // A non-forced exception is re-raised from scratch (two phases).
+    if read_word(env, exc.to_bits() + EXC_PRIVATE_1) == 0 {
+        match sjlj_raise(env, exc.to_bits()) {
+            None => return 0,
+            Some(code) => log!("_Unwind_SjLj_Resume_or_Rethrow — real rethrow failed (code {})", code),
+        }
+    }
     log!("_Unwind_SjLj_Resume_or_Rethrow — bypassing");
     if !unwind_to_app_frame(env) {
         log!(
@@ -428,4 +706,15 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(_Unwind_SjLj_RaiseException(_)),
     export_c_func!(_Unwind_SjLj_Resume(_)),
     export_c_func!(_Unwind_SjLj_Resume_or_Rethrow(_)),
+    export_c_func!(_Unwind_GetLanguageSpecificData(_)),
+    export_c_func!(_Unwind_GetRegionStart(_)),
+    export_c_func!(_Unwind_GetIP(_)),
+    export_c_func!(_Unwind_GetIPInfo(_, _)),
+    export_c_func!(_Unwind_SetIP(_, _)),
+    export_c_func!(_Unwind_GetGR(_, _)),
+    export_c_func!(_Unwind_SetGR(_, _, _)),
+    export_c_func!(_Unwind_GetCFA(_)),
+    export_c_func!(_Unwind_GetDataRelBase(_)),
+    export_c_func!(_Unwind_GetTextRelBase(_)),
+    export_c_func!(_Unwind_DeleteException(_)),
 ];
