@@ -118,44 +118,12 @@ fn check_or_register_cond(env: &mut Environment, cond: MutPtr<pthread_cond_t>) -
     }
 }
 
-
-fn diag_cond(env: &Environment, what: &str, cond: u32, extra: u32) {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    static SEEN: Mutex<Option<HashMap<(String, u32), u32>>> = Mutex::new(None);
-    let mut g = SEEN.lock().unwrap();
-    let c = g.get_or_insert_with(HashMap::new).entry((what.to_string(), cond)).or_insert(0);
-    *c += 1;
-    let cap = if what.contains("wait") { 20 } else { 4 };
-    if *c <= cap {
-        log!("[DIAG-C] thread {} {} cond {:#x} extra {:#x} lr {:#x} (count {})", env.current_thread, what, cond, extra, env.cpu.regs()[14], *c);
-    }
-    if what == "wait" && env.current_thread != 0 && *c == 1 {
-        let mut fp = env.cpu.regs()[7];
-        let mut chain = String::new();
-        for _ in 0..14 {
-            if fp < 0x1000 || fp & 3 != 0 {
-                break;
-            }
-            let lr: u32 = env.mem.read(crate::mem::ConstPtr::<u32>::from_bits(fp + 4));
-            chain.push_str(&format!("{:#x} ", lr));
-            let next: u32 = env.mem.read(crate::mem::ConstPtr::<u32>::from_bits(fp));
-            if next <= fp {
-                break;
-            }
-            fp = next;
-        }
-        log!("[DIAG-C] thread {} wait-chain cond {:#x}: {}", env.current_thread, cond, chain);
-    }
-}
-
 pub fn pthread_cond_timedwait(
     env: &mut Environment,
     cond: MutPtr<pthread_cond_t>,
     mutex: MutPtr<pthread_mutex_t>,
     abs_time: ConstPtr<timespec>,
 ) -> i32 {
-    diag_cond(env, "timedwait", cond.to_bits(), mutex.to_bits());
     let time = env.mem.read(abs_time);
     // Per POSIX, tv_sec and tv_nsec are signed but negative values are invalid.
     // Real iOS clamps them to 0 rather than crashing. Some games (e.g. Unity
@@ -221,7 +189,6 @@ pub fn pthread_cond_wait(
     cond: MutPtr<pthread_cond_t>,
     mutex: MutPtr<pthread_mutex_t>,
 ) -> i32 {
-    diag_cond(env, "wait", cond.to_bits(), mutex.to_bits());
     if let Err(e) = check_or_register_cond(env, cond) {
         return e;
     }
@@ -269,7 +236,6 @@ pub fn pthread_cond_wait(
 }
 
 pub fn pthread_cond_signal(env: &mut Environment, cond: MutPtr<pthread_cond_t>) -> i32 {
-    diag_cond(env, "signal", cond.to_bits(), 0);
     if let Err(e) = check_or_register_cond(env, cond) {
         return e;
     }
@@ -297,7 +263,6 @@ pub fn pthread_cond_signal(env: &mut Environment, cond: MutPtr<pthread_cond_t>) 
 }
 
 pub fn pthread_cond_broadcast(env: &mut Environment, cond: MutPtr<pthread_cond_t>) -> i32 {
-    diag_cond(env, "broadcast", cond.to_bits(), 0);
     if let Err(e) = check_or_register_cond(env, cond) {
         return e;
     }

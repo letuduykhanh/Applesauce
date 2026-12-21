@@ -83,78 +83,6 @@ fn write_xsubi(env: &mut Environment, xsubi: MutPtr<u16>, value: u64) {
     env.mem.write(xsubi + 2, ((value >> 32) & 0xFFFF) as u16);
 }
 
-/// [DIAG] Logs the guest call site (PC, LR, r0-r3) for the first few events
-/// of each kind, so a failing guest function can be found with `nm`.
-pub fn diag_guest_site(env: &Environment, what: &str) {
-    use std::collections::HashSet;
-    use std::sync::Mutex;
-    static SEEN: Mutex<Option<HashSet<(String, u32)>>> = Mutex::new(None);
-    let r = env.cpu.regs();
-    {
-        let mut guard = SEEN.lock().unwrap();
-        let seen = guard.get_or_insert_with(HashSet::new);
-        if seen.len() >= 200 || !seen.insert((what.to_string(), r[13])) {
-            return;
-        }
-    }
-    log!(
-        "[DIAG] {}: pc={:#x} lr={:#x} r0={:#x} r1={:#x} r2={:#x} r3={:#x} sp={:#x}",
-        what, r[15], r[14], r[0], r[1], r[2], r[3], r[13]
-    );
-    // Words on the guest stack that look like return addresses into the
-    // game's own code (text segment is 0x8fd0..0xf481d8), to name the caller.
-    let sp = r[13];
-    let mut callers: Vec<u32> = Vec::new();
-    for i in 0..96u32 {
-        let word: u32 = env.mem.read(ConstPtr::<u32>::from_bits(sp.wrapping_add(i * 4)));
-        if (0x8fd0..0xf4_81d8).contains(&(word & !1)) {
-            callers.push(word);
-        }
-    }
-    log!("[DIAG] {}: stack code addrs: {:x?}", what, callers);
-    // Return addresses into the bundled libstdc++ (loaded near 0x374a0000)
-    // and the first stack words, to name the std:: call chain.
-    let mut libs: Vec<u32> = Vec::new();
-    let mut top: Vec<u32> = Vec::new();
-    for i in 0..160u32 {
-        let word: u32 = env.mem.read(ConstPtr::<u32>::from_bits(sp.wrapping_add(i * 4)));
-        if (0x374a_0000..0x3756_0000).contains(&word) {
-            libs.push(word);
-        }
-        if i < 24 {
-            top.push(word);
-        }
-    }
-    {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static FULL: AtomicU32 = AtomicU32::new(0);
-        if FULL.fetch_add(1, Ordering::Relaxed) < 2 {
-            for row in 0..32u32 {
-                let mut words: Vec<u32> = Vec::new();
-                for i in 0..16u32 {
-                    words.push(env.mem.read(ConstPtr::<u32>::from_bits(
-                        sp.wrapping_add((row * 16 + i) * 4),
-                    )));
-                }
-                log!("[DIAG] {}: stack[{:#x}..]: {:x?}", what, row * 64, words);
-            }
-            crate::dyld::diag_dump_calls();
-        }
-    }
-    log!("[DIAG] {}: stack libstdc++ addrs: {:x?}", what, libs);
-    log!("[DIAG] {}: stack top words: {:x?}", what, top);
-    for (name, p) in [("r1", r[1]), ("r2", r[2])] {
-        if p >= 0x1000 && p < 0xffff_0000 {
-            let mut bytes: Vec<u8> = Vec::new();
-            for i in 0..32u32 {
-                let b: u8 = env.mem.read(ConstPtr::<u8>::from_bits(p.wrapping_sub(12).wrapping_add(i)));
-                bytes.push(b);
-            }
-            log!("[DIAG] {}: bytes at {}-12: {:02x?}", what, name, bytes);
-        }
-    }
-}
-
 fn malloc(env: &mut Environment, mut size: GuestUSize) -> MutVoidPtr {
     set_errno(env, 0);
 
@@ -192,108 +120,15 @@ fn malloc(env: &mut Environment, mut size: GuestUSize) -> MutVoidPtr {
             "TouchHLE::libc::stdlib: malloc({:#x}) refused as out of range — returning NULL",
             size
         );
-        diag_guest_site(env, "malloc refused");
         set_errno(env, crate::libc::errno::ENOMEM);
         return MutVoidPtr::null();
     }
 
     let ptr = env.mem.alloc(size);
-    {
-        let lr = env.cpu.regs()[14] & !1;
-        if (0x2a0000..0x2b0000).contains(&lr) || (0x325000..0x32a000).contains(&lr) || size == 0x2530 {
-            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n < 3000 {
-                log!("[DIAG-M] malloc({:#x}) = {:#x} lr {:#x}", size, ptr.to_bits(), lr);
-            }
-        }
-    }
-    diag_watch(env, "malloc", ptr.to_bits(), size);
     if ptr.is_null() {
         set_errno(env, crate::libc::errno::ENOMEM);
     }
     ptr.cast()
-}
-
-/// DIAG: remember live guest heap blocks (start -> size, first game-code
-/// return address on the stack) so a block holding a bad object can be named.
-static DIAG_ALLOCS: std::sync::Mutex<std::collections::BTreeMap<u32, (u32, u32)>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-/// DIAG: the address of the NULL std::string seen in the failing run.
-pub const DIAG_W: u32 = 0x18910d8;
-
-pub fn diag_watch(env: &Environment, what: &str, addr: u32, size: u32) {
-    if addr == 0 {
-        return;
-    }
-    {
-        let real = if what == "free" || what == "realloc-old-free" { env.mem.malloc_size(ConstVoidPtr::from_bits(addr)) } else { size };
-        if addr <= DIAG_W && DIAG_W < addr.saturating_add(real) {
-            let r = env.cpu.regs();
-            let word: u32 = env.mem.read(ConstPtr::<u32>::from_bits(DIAG_W));
-            log!(
-                "[DIAG-W] {} base={:#x} size={:#x} word@W={:#x} pc={:#x} lr={:#x}",
-                what, addr, real, word, r[15], r[14]
-            );
-        }
-    }
-    let mut map = DIAG_ALLOCS.lock().unwrap();
-    if what == "free" {
-        map.remove(&addr);
-        return;
-    }
-    if size < 16 {
-        return;
-    }
-    let sp = env.cpu.regs()[13];
-    let mut site = 0u32;
-    for i in 0..96u32 {
-        let word: u32 = env.mem.read(ConstPtr::<u32>::from_bits(sp.wrapping_add(i * 4)));
-        if (0x8fd0..0xf4_81d8).contains(&(word & !1)) {
-            site = word;
-            break;
-        }
-    }
-    map.insert(addr, (size, site));
-}
-
-/// DIAG: name the heap block behind every heap-looking word near `sp`.
-pub fn diag_heap_scan(env: &Environment) {
-    {
-        let mut words: Vec<u32> = Vec::new();
-        for i in 0..28u32 {
-            words.push(env.mem.read(ConstPtr::<u32>::from_bits(DIAG_W - 0x30 + i * 4)));
-        }
-        log!("[DIAG-W] at raise: words from W-0x30: {:x?}", words);
-    }
-    let sp = env.cpu.regs()[13];
-    let map = DIAG_ALLOCS.lock().unwrap();
-    let mut seen = std::collections::HashSet::new();
-    let mut untracked = 0u32;
-    for i in 0..4096u32 {
-        let w: u32 = env.mem.read(ConstPtr::<u32>::from_bits(sp.wrapping_add(i * 4)));
-        if !(0x0100_0000..0x2000_0000).contains(&w) {
-            continue;
-        }
-        if map.range(..=w).next_back().map_or(true, |(&st, &(sz, _))| w >= st + sz)
-            && untracked < 30
-            && seen.insert(w)
-        {
-            untracked += 1;
-            let first: u32 = env.mem.read(ConstPtr::<u32>::from_bits(w));
-            log!("[DIAG] heap-scan stack[+{:#x}]={:#x} untracked, first word {:#x}", i * 4, w, first);
-        }
-        if let Some((&start, &(size, site))) = map.range(..=w).next_back() {
-            if w < start + size && seen.insert(start) {
-                let first: u32 = env.mem.read(ConstPtr::<u32>::from_bits(start));
-                log!(
-                    "[DIAG] heap-scan stack[+{:#x}]={:#x} in block {:#x} size {:#x} allocated near game code {:#x}, first word {:#x}",
-                    i * 4, w, start, size, site, first
-                );
-            }
-        }
-    }
 }
 
 fn malloc_size(env: &mut Environment, ptr: ConstVoidPtr) -> GuestUSize {
@@ -335,15 +170,7 @@ fn calloc(env: &mut Environment, count: GuestUSize, size: GuestUSize) -> MutVoid
         total = 1;
         // Защита от падения
     }
-    let p = env.mem.calloc(total);
-    {
-        let lr = env.cpu.regs()[14] & !1;
-        if (0x2a0000..0x2b0000).contains(&lr) || (0x325000..0x32a000).contains(&lr) || total == 0x2530 {
-            log!("[DIAG-M] calloc({:#x}) = {:#x} lr {:#x}", total, p.to_bits(), lr);
-        }
-    }
-    diag_watch(env, "calloc", p.to_bits(), total);
-    p
+    env.mem.calloc(total)
 }
 
 fn NSZoneMalloc(env: &mut Environment, _zone: id, mut size: GuestUSize) -> MutVoidPtr {
@@ -460,10 +287,7 @@ fn realloc(env: &mut Environment, ptr: MutVoidPtr, mut size: GuestUSize) -> MutV
     if size == 0 {
         size = 1;
     }
-    diag_watch(env, "realloc-old-free", ptr.to_bits(), 1);
-    let np = env.mem.realloc(ptr, size);
-    diag_watch(env, "realloc-new", np.to_bits(), size);
-    np
+    env.mem.realloc(ptr, size)
 }
 
 fn reallocf(env: &mut Environment, ptr: MutVoidPtr, mut size: GuestUSize) -> MutVoidPtr {
@@ -487,7 +311,6 @@ fn reallocf(env: &mut Environment, ptr: MutVoidPtr, mut size: GuestUSize) -> Mut
 }
 
 fn free(env: &mut Environment, ptr: MutVoidPtr) {
-    diag_watch(env, "free", ptr.to_bits(), 1);
     if env.objc.get_host_object(ptr.cast()).is_some() {
         log!(
             "App attempted to call free({:?}) on an object, calling dealloc_object() instead!",
@@ -592,7 +415,6 @@ fn strtod(env: &mut Environment, nptr: ConstPtr<u8>, endptr: MutPtr<MutPtr<u8>>)
     set_errno(env, 0);
     log_dbg!("strtod nptr {}", env.mem.cstr_at_utf8(nptr).unwrap());
     let (res, len) = atof_inner(env, nptr).unwrap_or((0.0, 0));
-    diag_strto(env, "strtod", nptr, res, len);
     if !endptr.is_null() {
         env.mem.write(endptr, (nptr + len).cast_mut());
     }
@@ -1042,7 +864,6 @@ fn bsearch(
 fn strtof(env: &mut Environment, nptr: ConstPtr<u8>, endptr: MutPtr<ConstPtr<u8>>) -> f32 {
     set_errno(env, 0);
     let (number, length) = atof_inner(env, nptr).unwrap_or((0.0, 0));
-    diag_strto(env, "strtof", nptr, number, length);
     if !endptr.is_null() {
         env.mem.write(endptr, nptr + length);
     }
@@ -2116,14 +1937,4 @@ where
         return Err(());
     };
     Ok((res, whitespace_len + len))
-}
-
-/// Diagnostic: log the first few float conversions the guest requests.
-fn diag_strto(env: &Environment, what: &str, nptr: ConstPtr<u8>, value: f64, len: u32) {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static N: AtomicU32 = AtomicU32::new(0);
-    if N.fetch_add(1, Ordering::Relaxed) < 100 {
-        let text = env.mem.cstr_at_utf8(nptr).map(|s| s.to_string());
-        log!("[DIAG] {}({:?}) => {} consumed {}", what, text, value, len);
-    }
 }

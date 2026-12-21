@@ -14,43 +14,7 @@ use crate::environment::Environment;
 // ронять весь эмулятор из-за бага в одной игре, логируем громко и
 // возвращаемся: пусть гость продолжит работу до следующей фатальной ошибки
 // (которая, если что, тоже будет защищена аналогичной обработкой).
-pub fn __stack_chk_fail(env: &mut Environment) {
-    {
-        let regs = env.cpu.regs();
-        {
-            use crate::mem::{MutPtr, Ptr};
-            let sp = regs[13];
-            let r6 = regs[6];
-            let guard: u32 = env.mem.read(MutPtr::<u32>::from_bits(r6));
-            let mut words = String::new();
-            for i in 0..24u32 {
-                let w: u32 = env.mem.read(MutPtr::<u32>::from_bits(sp + 0x330 + i * 4));
-                words.push_str(&format!(" {:08x}", w));
-            }
-            let mut near = String::new();
-            for i in 0..16u32 {
-                let w: u32 = env.mem.read(MutPtr::<u32>::from_bits(r6 - 0x20 + i * 4));
-                near.push_str(&format!(" {:08x}", w));
-            }
-            log!("[DIAG-SSP2] words around guard (r6-0x20..):{}", near);
-            let sp64: u32 = env.mem.read(MutPtr::<u32>::from_bits(sp + 0x64));
-            let mut hdr = String::new();
-            for i in 0..8u32 {
-                let w: u32 = env.mem.read(MutPtr::<u32>::from_bits(sp64.wrapping_sub(12) + i * 4));
-                hdr.push_str(&format!(" {:08x}", w));
-            }
-            log!("[DIAG-SSP2] [sp+0x64]={:#x} words from p-12:{}", sp64, hdr);
-            log!("[DIAG-SSP] r6={:#x} [r6]={:#x} slot[sp+0x35c]={:#x} frame sp+0x330..:{}",
-                 r6, guard, env.mem.read(MutPtr::<u32>::from_bits(sp + 0x35c)), words);
-        }
-        log!(
-            "[DIAG-SSP] lr={:#x} sp={:#x} r4={:#x} r7={:#x}",
-            regs[14],
-            regs[13],
-            regs[4],
-            regs[7]
-        );
-    }
+pub fn __stack_chk_fail(_env: &mut Environment) {
     log!(
         "*** __stack_chk_fail: stack smashing detected in guest! The guest's stack canary was \
          corrupted. This usually means the app has a real buffer overflow bug. On real iOS this \

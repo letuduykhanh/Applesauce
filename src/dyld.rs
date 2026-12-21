@@ -317,11 +317,6 @@ fn link_cxxabi_typeinfo(
 /// encodings and skipped (with a warning) if the library doesn't match, so an
 /// unexpected libstdc++ build can never be silently mis-patched.
 fn patch_string_s_construct_null(dylib: &MachO, mem: &mut Mem) {
-    // [DIAG fix18] patch disabled to test whether it produces the NULL string.
-    log!("[DIAG] patch_string_s_construct_null disabled for {}", dylib.name);
-    if true {
-        return;
-    }
     const SYM: &str = "__ZNSs12_S_constructIPKcEEPcT_S3_RKSaIcESt20forward_iterator_tag";
     let Some(&entry_with_thumb_bit) = dylib.exported_symbols.get(SYM) else {
         return;
@@ -401,69 +396,13 @@ fn patch_string_s_construct_null(dylib: &MachO, mem: &mut Mem) {
     );
 }
 
-/// Make the bundled libstdc++'s `std::string` C1 constructor wrappers return
-/// `this` in r0.
-///
-/// Code built by Apple's clang for armv7 (the iOS C++ ABI) treats constructors
-/// as returning `this` and uses the returned r0 directly, for example to pass
-/// a freshly built temporary `std::string` on as an argument. The bundled
-/// libstdc++ 4.2 was built by GCC, whose constructors return whatever r0
-/// happens to hold; `string(const char*, alloc)` leaves the character data
-/// pointer there. The caller then treats that data pointer as a `std::string`
-/// object and reads a NULL string out of it.
-///
-/// The three affected C1 wrappers all look like
-/// `push {r7, lr}; add r7, sp, #0; bl <C2>; pop {r7, pc}`. We rewrite them to
-/// `push {r0, lr}; nop; bl <C2>; pop {r0, pc}`, which keeps the stack 8-byte
-/// aligned, leaves r7 alone, and returns the original `this`. A wrapper that
-/// does not match this exact shape is left untouched.
-fn patch_string_ctors_return_this(dylib: &MachO, mem: &mut Mem) {
-    const SYMS: [&str; 3] = [
-        "__ZNSsC1EPKcRKSaIcE",
-        "__ZNSsC1ERKSs",
-        "__ZNSsC1ERKSsmm",
-    ];
-    let mut patched = 0;
-    for sym in SYMS {
-        let Some(&entry_with_thumb_bit) = dylib.exported_symbols.get(sym) else {
-            continue;
-        };
-        if entry_with_thumb_bit & 1 == 0 {
-            continue;
-        }
-        let entry = entry_with_thumb_bit & !1;
-        let rd = |mem: &Mem, off: u32| -> u16 { mem.read(Ptr::<u16, false>::from_bits(entry + off)) };
-        let shape_ok = rd(mem, 0) == 0xb580 // push {r7, lr}
-            && rd(mem, 2) == 0xaf00 // add r7, sp, #0
-            && rd(mem, 4) & 0xf800 == 0xf000 // first half of a 32-bit bl
-            && rd(mem, 6) & 0xd000 == 0xd000
-            && rd(mem, 8) == 0xbd80; // pop {r7, pc}
-        if !shape_ok {
-            log!("Warning: {} in {} has an unexpected shape; not patched.", sym, dylib.name);
-            continue;
-        }
-        mem.write(Ptr::<u16, true>::from_bits(entry), 0xb501u16); // push {r0, lr}
-        mem.write(Ptr::<u16, true>::from_bits(entry + 2), 0xbf00u16); // nop
-        mem.write(Ptr::<u16, true>::from_bits(entry + 8), 0xbd01u16); // pop {r0, pc}
-        patched += 1;
-    }
-    if patched > 0 {
-        log!(
-            "Patched {} libstdc++ std::string constructors in {} to return `this`.",
-            patched,
-            dylib.name
-        );
-    }
-}
-
 /// Make every complete-object constructor (`C1`) and non-deleting destructor
 /// (`D1`, `D2`) exported by the bundled libstdc++ return `this` in r0.
 ///
 /// Apple's clang constructors and destructors return `this` and callers use
 /// r0 afterwards (e.g. `~ofstream` then `r0 + 0x2c` as the virtual `ios_base`);
-/// the bundled GCC-built libstdc++ 4.2 leaves an arbitrary value there. The
-/// string wrappers are patched in place by [patch_string_ctors_return_this];
-/// this covers the rest (streams, locale, ...) with a small ARM thunk per
+/// the bundled GCC-built libstdc++ 4.2 leaves an arbitrary value there. This
+/// covers streams, locale, strings, ... with a small ARM thunk per
 /// export: `push {r0, lr}; ldr r12, [pc, #4]; blx r12; pop {r0, pc}; .word target`.
 /// Only functions with at most four word arguments are affected by the extra
 /// 8 bytes of stack the thunk uses, which holds for constructors in practice.
@@ -600,6 +539,11 @@ impl Dyld {
 
         self.patch_ctw_lexical_cast_float(bundle, mem);
 
+        // Warlords and Autumn Dynasty keep the real C++ throw path, so the
+        // `__throw_*` and `_S_construct` patches below stay off for them.
+        let keeps_real_throw = bundle.bundle_identifier().starts_with("com.touchdimensions.CTW")
+            || bundle.bundle_identifier().starts_with("com.bulkypix.autumnwar");
+
         // The `std::__throw_*` helpers in the bundled libstdc++ dylib are
         // `noreturn` — they construct and throw a C++ exception. touchHLE
         // has no real unwinder, so a thrown exception inside libstdc++
@@ -646,8 +590,7 @@ impl Dyld {
                 let Some(&entry_with_thumb_bit) = dylib.exported_symbols.get(sym) else {
                     continue;
                 };
-                // DIAG fix10: keep the real throw now that a real SjLj unwinder exists.
-                if entry_with_thumb_bit != 0 {
+                if keeps_real_throw && entry_with_thumb_bit != 0 {
                     continue;
                 }
                 let entry = entry_with_thumb_bit & !1;
@@ -699,8 +642,9 @@ impl Dyld {
             // `_S_construct` so it jumps to the function's existing
             // "empty string" path (which returns `_S_empty_rep()._M_refdata()`)
             // instead of the throw / over-sized-copy path.
-            patch_string_s_construct_null(dylib, mem);
-            patch_string_ctors_return_this(dylib, mem);
+            if !keeps_real_throw {
+                patch_string_s_construct_null(dylib, mem);
+            }
         }
     }
 
@@ -1540,9 +1484,6 @@ impl Dyld {
                 HostConstant::NullPtr => {
                     let null_ptr: ConstVoidPtr = Ptr::null();
                     let null_ptr_ptr = env.mem.alloc_and_write(null_ptr);
-                    if symbol_ptr_ptr.to_bits() == 0x10d80b8 {
-                        DIAG_GUARD.store(null_ptr_ptr.to_bits(), std::sync::atomic::Ordering::Relaxed);
-                    }
                     null_ptr_ptr.cast().cast_const()
                 }
                 HostConstant::Custom(f) => f(env),
@@ -1587,8 +1528,6 @@ impl Dyld {
                     );
                     return None;
                 };
-                diag_record_call(symbol, cpu);
-                diag_poll_object(symbol, mem, cpu);
                 log_dbg!("Call to host function, already linked: {}", symbol);
                 Some(f)
             }
@@ -1906,104 +1845,6 @@ fn dyld_stub_binder(_env: &mut Environment, _arg: u32) {
 /// `int`/`uid_t`/`pid_t`/pointer return types.
 fn unimplemented_function_stub(_env: &mut Environment) -> i32 {
     0
-}
-
-/// DIAG: log every change of the 14 words of the object at 0x18910a8 (string
-/// member at +0x30), with the host call that was running when we noticed.
-fn diag_poll_object(symbol: &'static str, mem: &Mem, cpu: &Cpu) {
-    {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static DUMPS: AtomicU32 = AtomicU32::new(0);
-        let r = cpu.regs();
-        let w30: u32 = mem.read(Ptr::<u32, false>::from_bits(0x18910d8));
-        if symbol == "__Unwind_SjLj_Register"
-            && r[14] == 0x374b8cb3
-            && w30 == 0x374d94fc
-            && DUMPS.fetch_add(1, Ordering::Relaxed) < 6
-        {
-            log!("[DIAG-S] string-assign entry regs={:x?} sp={:#x}", &r[..13], r[13]);
-            for (name, p) in [("r0", r[0]), ("r1", r[1]), ("r2", r[2]), ("r4", r[4])] {
-                if p >= 0x10000 && p < 0x4000_0000 {
-                    let mut words: Vec<u32> = Vec::new();
-                    for i in 0..12u32 {
-                        words.push(mem.read(Ptr::<u32, false>::from_bits(p - 16 + 4 * i)));
-                    }
-                    log!("[DIAG-S] {}={:#x}: words from -16: {:x?}", name, p, words);
-                    // If this looks like a std::string*, show its data pointer's rep.
-                    let d = words[4];
-                    if d >= 0x10000 && d < 0x4000_0000 {
-                        let rep: Vec<u32> = (0..3u32)
-                            .map(|i| mem.read(Ptr::<u32, false>::from_bits(d - 12 + 4 * i)))
-                            .collect();
-                        log!("[DIAG-S] {} data ptr {:#x} rep(len,cap,refc)={:x?}", name, d, rep);
-                    }
-                }
-            }
-        }
-    }
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static LAST: std::sync::Mutex<[u32; 14]> = std::sync::Mutex::new([0; 14]);
-    static LOGGED: AtomicU32 = AtomicU32::new(0);
-    const BASE: u32 = 0x18910a8;
-    let mut cur = [0u32; 14];
-    for (i, w) in cur.iter_mut().enumerate() {
-        *w = mem.read(Ptr::<u32, false>::from_bits(BASE + 4 * i as u32));
-    }
-    let mut last = LAST.lock().unwrap();
-    if *last == cur {
-        return;
-    }
-    let changed: Vec<usize> = (0..14).filter(|&i| last[i] != cur[i]).collect();
-    *last = cur;
-    if LOGGED.fetch_add(1, Ordering::Relaxed) >= 80 {
-        return;
-    }
-    let r = cpu.regs();
-    log!(
-        "[DIAG-O] before host call {} (lr={:#x}) words changed {:?}; str@+0x30={:#x} all={:x?}",
-        symbol, r[14], changed, cur[12], cur
-    );
-}
-
-// ---- DIAG: ring buffer of the most recent guest->host calls ----
-type DiagCall = (&'static str, u32, [u32; 4]);
-static DIAG_CALLS: std::sync::Mutex<std::collections::VecDeque<DiagCall>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
-
-pub static DIAG_GUARD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub static DIAG_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub static DIAG_W2_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-fn diag_record_call(symbol: &'static str, cpu: &Cpu) {
-    {
-        use std::sync::atomic::Ordering;
-        let tid = DIAG_TID.load(Ordering::Relaxed);
-        if tid != 0 && DIAG_W2_COUNT.fetch_add(1, Ordering::Relaxed) < 3000 {
-            let r = cpu.regs();
-            log!("[DIAG-W2] tid {} {} lr={:#x} args={:#x},{:#x},{:#x},{:#x}", tid, symbol, r[14], r[0], r[1], r[2], r[3]);
-        }
-    }
-    if symbol.contains("SjLj") || symbol.contains("pthread_getspecific") || symbol.contains("pthread_mutex") {
-        return;
-    }
-    let r = cpu.regs();
-    let mut q = DIAG_CALLS.lock().unwrap();
-    if q.len() >= 400 {
-        q.pop_front();
-    }
-    q.push_back((symbol, r[14], [r[0], r[1], r[2], r[3]]));
-}
-
-/// DIAG: log the most recent guest->host calls (oldest first).
-pub fn diag_dump_calls() {
-    let q = DIAG_CALLS.lock().unwrap();
-    log!("[DIAG] last {} host calls (oldest first):", q.len());
-    for (sym, lr, a) in q.iter() {
-        log!(
-            "[DIAG] call {} lr={:#x} args={:#x},{:#x},{:#x},{:#x}",
-            sym, lr, a[0], a[1], a[2], a[3]
-        );
-    }
 }
 
 /// Host replacement for CTW's `boost::detail::lexical_cast<float, std::string,

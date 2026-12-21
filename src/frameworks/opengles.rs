@@ -9,7 +9,7 @@
 //! surface. See [crate::gles] for other uses and a discussion of the broader
 //! topic.
 
-pub mod eagl;
+mod eagl;
 pub use eagl::present_pixels_via_guest_context;
 mod gles_guest;
 

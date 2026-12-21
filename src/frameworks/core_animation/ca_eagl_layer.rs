@@ -224,21 +224,6 @@ pub fn find_fullscreen_eagl_layer(env: &mut Environment) -> id {
             || layer_host_obj.opacity != 1.0
             || !layer_host_obj.affine_transform.is_identity()
         {
-            static DIAG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let n = DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n < 5 {
-                log!(
-                    "[DIAG] find_fullscreen_eagl_layer: layer {:?} rejected: bounds {:?}, anchor {:?}, position {:?}, hidden {}, opacity {}, identity {}; screen {:?}",
-                    layer,
-                    layer_host_obj.bounds,
-                    layer_host_obj.anchor_point,
-                    layer_host_obj.position,
-                    layer_host_obj.hidden,
-                    layer_host_obj.opacity,
-                    layer_host_obj.affine_transform.is_identity(),
-                    screen_bounds
-                );
-            }
             return nil;
         }
 

@@ -56,7 +56,6 @@ pub fn vm_allocate(
     log_dbg!("vm_allocate() implemented atop standard allocator");
     let allocated = env.mem.alloc(new_size);
     let address = allocated.to_bits();
-    crate::libc::stdlib::diag_watch(env, "vm_allocate", address, new_size);
     assert!(address & PAGE_SIZE_ALIGN_MASK == 0);
     env.mem.write(address_ptr, address);
 
@@ -168,7 +167,6 @@ fn vm_remap(
 
     let allocated = env.mem.alloc(new_size);
     let address = allocated.to_bits();
-    crate::libc::stdlib::diag_watch(env, "vm_allocate", address, new_size);
     assert!(address & PAGE_SIZE_ALIGN_MASK == 0);
 
     // Copy the source region's bytes so the new mapping reads back the same

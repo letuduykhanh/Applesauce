@@ -248,14 +248,6 @@ fn generate_binary_load_order(graph: &[BinaryDependencyNode]) -> Result<Vec<usiz
 
 /// Enforces the one (real) Environment limit. See
 /// [Environment::with_yielder] for why this is needed.
-pub static DIAG_HB_SLICES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static DIAG_HB_PC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub static DIAG_HB_LR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub static DIAG_HB_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub static DIAG_STEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub static DIAG_PC: std::sync::LazyLock<std::sync::Mutex<HashMap<u32, u32>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-
 static ENVIRONMENT_INSTANCE_EXISTS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -486,14 +478,14 @@ impl Environment {
         // We always reset this flag depending on which game is launched.
         // Warlords (CTW) reads freed C++ objects (a dangling label's std::string
         // member must keep its old contents, as on iOS), so zero on alloc.
-        let is_ctw = bundle
+        let is_ctw_engine = bundle
             .bundle_identifier()
             .starts_with("com.touchdimensions.CTW")
             // Autumn Dynasty shares Warlords' engine and also reads freed memory.
             || bundle
                 .bundle_identifier()
                 .starts_with("com.bulkypix.autumnwar");
-        mem.zero_memory_on_free = !is_spore && !is_critter_crunch && !is_ctw;
+        mem.zero_memory_on_free = !is_spore && !is_critter_crunch && !is_ctw_engine;
         if is_spore {
             log!("Applying game-specific hack for Spore Origins: zeroing memory on alloc instead of free.");
         }
@@ -1701,7 +1693,6 @@ impl Environment {
         self.threads[self.current_thread].host_context = old_context.take();
         *old_context = Some(new_host_ctx);
         self.current_thread = new_thread;
-        crate::dyld::DIAG_TID.store(new_thread as u32, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cold]
@@ -2039,29 +2030,6 @@ impl Environment {
                             svc_pc,
                             svc,
                         ) {
-                            {
-                                // DIAG: find the first guest->host call after the guard block
-                                // (0x36479e90) stops being zero; the writer ran just before it.
-                                use std::sync::atomic::{AtomicU32, AtomicBool, Ordering::Relaxed};
-                                static PREV: AtomicU32 = AtomicU32::new(0);
-                                static PREV_LR: AtomicU32 = AtomicU32::new(0);
-                                static DONE: AtomicBool = AtomicBool::new(false);
-                                if !DONE.load(Relaxed) {
-                                    let g: u32 = self.mem.read(mem::ConstPtr::<u32>::from_bits(crate::dyld::DIAG_GUARD.load(std::sync::atomic::Ordering::Relaxed)));
-                                    if g != 0 && g != 0xffff_ffff_u32.wrapping_add(1) {
-                                        DONE.store(true, Relaxed);
-                                        let r = self.cpu.regs();
-                                        log!(
-                                            "[DIAG-G] guard became {:#x}; this call svc_pc={:#x} lr={:#x} r0={:#x} r1={:#x}; previous call svc_pc={:#x} lr={:#x}",
-                                            g, svc_pc, r[14], r[0], r[1],
-                                            PREV.load(Relaxed), PREV_LR.load(Relaxed)
-                                        );
-                                        crate::dyld::diag_dump_calls();
-                                    }
-                                    PREV.store(svc_pc, Relaxed);
-                                    PREV_LR.store(self.cpu.regs()[14], Relaxed);
-                                }
-                            }
                             f.call_from_guest(self);
 
                             // ORIGINAL LOGIC MERGED: Stack zeroing
@@ -2149,119 +2117,7 @@ impl Environment {
                 .remaining_ticks
                 .is_none_or(|remaining_ticks| remaining_ticks > 0)
             {
-                let state = if DIAG_STEP.load(std::sync::atomic::Ordering::Relaxed) {
-                    // DIAG: single-step until the guard block changes, then report the PC.
-                    let before = self.cpu.regs()[15];
-                    let mut one: Option<u64> = None;
-                    let st = self.cpu.run_or_step(&mut self.mem, one.as_mut());
-                    let g: u32 = self.mem.read(mem::ConstPtr::<u32>::from_bits(crate::dyld::DIAG_GUARD.load(std::sync::atomic::Ordering::Relaxed)));
-                    if g != 0 {
-                        DIAG_STEP.store(false, std::sync::atomic::Ordering::Relaxed);
-                        let r = self.cpu.regs();
-                        log!(
-                            "[DIAG-STEP] guard became {:#x} executing pc={:#x} (now pc={:#x}) thread {} regs r0-r12={:x?} sp={:#x} lr={:#x}",
-                            g, before, r[15], self.current_thread, &r[0..13], r[13], r[14]
-                        );
-                        let mut fp = r[7];
-                        let mut chain = String::new();
-                        for _ in 0..14 {
-                            if fp < 0x1000 {
-                                break;
-                            }
-                            let lr: u32 = self.mem.read(mem::ConstPtr::<u32>::from_bits(fp + 4));
-                            chain.push_str(&format!(" {:#x}", lr));
-                            fp = self.mem.read(mem::ConstPtr::<u32>::from_bits(fp));
-                        }
-                        log!("[DIAG-STEP] fp chain lrs:{}", chain);
-                        let sp = self.cpu.regs()[13];
-                        let mut st = String::new();
-                        for i in 0..48u32 {
-                            let w: u32 = self.mem.read(mem::ConstPtr::<u32>::from_bits(sp + i * 4));
-                            st.push_str(&format!(" {:x}", w));
-                        }
-                        log!("[DIAG-STEP] stack from sp:{}", st);
-                    }
-                    st
-                } else {
-                    self.cpu
-                        .run_or_step(&mut self.mem, self.remaining_ticks.as_mut())
-                };
-                {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    DIAG_HB_SLICES.fetch_add(1, Relaxed);
-                    DIAG_HB_PC.store(self.cpu.regs()[15], Relaxed);
-                    DIAG_HB_LR.store(self.cpu.regs()[14], Relaxed);
-                    DIAG_HB_THREAD.store(self.current_thread as u32, Relaxed);
-                    static HB_ONCE: std::sync::Once = std::sync::Once::new();
-                    HB_ONCE.call_once(|| {
-                        std::thread::spawn(|| {
-                            let mut last = u64::MAX;
-                            let mut dumped = false;
-                            loop {
-                            std::thread::sleep(std::time::Duration::from_secs(3));
-                            let now = DIAG_HB_SLICES.load(Relaxed);
-                            if now == last && !dumped {
-                                dumped = true;
-                                log!("[DIAG-HB] STALLED, dumping recent host calls");
-                                crate::dyld::diag_dump_calls();
-                            }
-                            last = now;
-                            log!(
-                                "[DIAG-HB] slices {} thread {} pc {:#x} lr {:#x}",
-                                DIAG_HB_SLICES.load(Relaxed),
-                                DIAG_HB_THREAD.load(Relaxed),
-                                DIAG_HB_PC.load(Relaxed),
-                                DIAG_HB_LR.load(Relaxed)
-                            );
-                            }
-                        });
-                    });
-                }
-                if self.cpu.regs()[15] >= 0xf000_0000 {
-                    static DIAG_BADPC: std::sync::atomic::AtomicU32 =
-                        std::sync::atomic::AtomicU32::new(0);
-                    let n = DIAG_BADPC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let r = *self.cpu.regs();
-                    if n < 5 {
-                        log!("[DIAG-BADPC] #{} pc {:#x} lr {:#x} sp {:#x} regs {:x?}", n, r[15], r[14], r[13], &r[0..13]);
-                        let mut st = String::new();
-                        for i in 0..24u32 {
-                            let w: u32 = self.mem.read(mem::ConstPtr::<u32>::from_bits(r[13] + i * 4));
-                            st.push_str(&format!(" {:x}", w));
-                        }
-                        log!("[DIAG-BADPC] stack from sp:{}", st);
-                        let s: u32 = self.mem.read(mem::ConstPtr::<u32>::from_bits(r[13] + 0x14));
-                        let mut sd = String::new();
-                        for i in 0..24u32 {
-                            let w: u32 = self.mem.read(mem::ConstPtr::<u32>::from_bits(s.wrapping_add(i * 4)));
-                            sd.push_str(&format!(" {:x}", w));
-                        }
-                        log!("[DIAG-BADPC] inflate state {:#x}:{}", s, sd);
-                        let z: u32 = self.mem.read(mem::ConstPtr::<u32>::from_bits(r[13] + 0x10));
-                        let mut zd = String::new();
-                        for i in 0..12u32 {
-                            let w: u32 = self.mem.read(mem::ConstPtr::<u32>::from_bits(z.wrapping_add(i * 4)));
-                            zd.push_str(&format!(" {:x}", w));
-                        }
-                        log!("[DIAG-BADPC] z_stream {:#x}:{}", z, zd);
-                        let zs: u32 = self.mem.read(mem::ConstPtr::<u32>::from_bits(z.wrapping_add(0x1c)));
-                        let mut sd2 = String::new();
-                        for i in 0..8u32 {
-                            let w: u32 = self.mem.read(mem::ConstPtr::<u32>::from_bits(zs.wrapping_add(i * 4)));
-                            sd2.push_str(&format!(" {:x}", w));
-                        }
-                        log!("[DIAG-BADPC] z->state {:#x}:{}", zs, sd2);
-                    }
-                    // Treat as `checkfn(0, NULL, 0)` returning adler32's initial value.
-                    self.cpu.regs_mut()[0] = 1;
-                    self.cpu.branch(GuestFunction::from_addr_with_thumb_bit(r[14]));
-                    continue;
-                }
-                if matches!(state, crate::cpu::CpuState::Normal) && self.current_thread == 0 {
-                    let pc = self.cpu.regs()[15];
-                    let mut m = DIAG_PC.lock().unwrap();
-                    *m.entry(pc >> 6).or_insert(0) += 1;
-                }
+                let state = self.cpu.run_or_step(&mut self.mem, self.remaining_ticks.as_mut());
                 match self.handle_cpu_state(state) {
                     ThreadNextAction::Continue => {}
                     ThreadNextAction::ReturnToHost => return,

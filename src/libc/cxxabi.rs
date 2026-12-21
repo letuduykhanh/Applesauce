@@ -581,28 +581,6 @@ fn _Unwind_SjLj_RaiseException(env: &mut Environment, exc: MutVoidPtr) -> i32 {
     // huge allocation and re-throwing bad_alloc every iteration). Key on the
     // throwing call site (LR) so unrelated throws don't share a counter.
     let site = env.cpu.regs()[Cpu::LR];
-    {
-        // DIAG: find the thrown type name. Scan the words before the unwind header for a
-        // pointer to a type_info whose name field points at a mangled type name.
-        let base = exc.to_bits();
-        for i in 1..=24u32 {
-            let a = base.wrapping_sub(i * 4);
-            let w: u32 = env.mem.read(MutPtr::<u32>::from_bits(a));
-            if w < 0x1000 || w >= 0x4000_0000 || w & 3 != 0 {
-                continue;
-            }
-            let np: u32 = env.mem.read(MutPtr::<u32>::from_bits(w + 4));
-            if np < 0x1000 || np >= 0x4000_0000 {
-                continue;
-            }
-            if let Ok(s) = env.mem.cstr_at_utf8(ConstPtr::<u8>::from_bits(np)) {
-                if !s.is_empty() && s.len() < 120 && s.chars().all(|c| c.is_ascii_graphic()) {
-                    log!("[DIAG-EXC] raise site={:#x} exc={:#x} word[-{}]={:#x} type name {:?}", site, base, i, w, s);
-                    break;
-                }
-            }
-        }
-    }
     let count = note_exception_throw(&format!("sjlj:{:#x}", site));
     if count <= 3 || count.is_multiple_of(64) {
         log!(
@@ -630,7 +608,6 @@ fn _Unwind_SjLj_RaiseException(env: &mut Environment, exc: MutVoidPtr) -> i32 {
             return 0;
         }
         Some(code) => {
-            crate::libc::stdlib::diag_heap_scan(env);
             log!(
             "_Unwind_SjLj_RaiseException — real unwind failed (code {}, site={:#x}); \
              falling back to the frame-pointer bypass",

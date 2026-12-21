@@ -644,35 +644,6 @@ pub const CLASSES: ClassExports = objc_classes! {
         renderbuffer as _
     };
 
-    {
-        use std::sync::atomic::Ordering::Relaxed;
-        let cd = DIAG_TAP_COUNTDOWN.load(Relaxed);
-        if cd > 0 {
-            DIAG_TAP_COUNTDOWN.store(cd - 1, Relaxed);
-            if cd == 1 {
-                let k = DIAG_TAP_NO.load(Relaxed);
-                let (px, w, h) = unsafe { read_renderbuffer(gles.as_mut(), Vec::new()) };
-                log!("[DIAG-TAP] saving capture for tap #{}", k);
-                crate::paths::diag_save_frame(&format!("diag_tap_{}.bmp", k % 12), w as u32, h as u32, &px);
-            }
-        }
-    }
-
-    {
-        static FR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = FR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let w0 = super::gles_guest::DIAG_WORLD_AT.load(std::sync::atomic::Ordering::Relaxed);
-        if n == 200 || n == 450 || n == 1000 || n == 1300 || n == 1800 || n == 2500
-            || (w0 != 0 && (n == w0 + 60 || n == w0 + 400))
-        {
-            let (px, w, h) = unsafe { read_renderbuffer(gles.as_mut(), Vec::new()) };
-            let nonzero = px.iter().filter(|&&b| b != 0).count();
-            let sum: u64 = px.iter().map(|&b| b as u64).sum();
-            log!("[DIAG-RB] present #{} renderbuffer {} {}x{} nonzero {} sum {}", n, renderbuffer, w, h, nonzero, sum);
-            crate::paths::diag_save_frame(&format!("diag_rb_{}.bmp", n), w as u32, h as u32, &px);
-        }
-    }
-
     std::mem::drop(gles);
 
     let Some(&drawable) = env
@@ -684,198 +655,6 @@ pub const CLASSES: ClassExports = objc_classes! {
         log_dbg!("Can't present a renderbuffer {:?} not bound to a drawable!", renderbuffer);
         return false;
     };
-
-    {
-        static DIAG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n < 5 || n % 600 == 0 {
-            log!(
-                "[DIAG] present #{}: drawable {:?}, fullscreen_layer {:?}, renderbuffer {}, force_composition {}",
-                n, drawable, fullscreen_layer, renderbuffer, env.options.force_composition
-            );
-        }
-        if n % 100 == 0 {
-            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            let t = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
-            let last = crate::libc::posix_io::DIAG_LAST_OPEN.lock().map(|g| g.clone()).unwrap_or_default();
-            log!("[DIAG-P] frame {} t={:.1}s opens={} last={}", n, t,
-                 crate::libc::posix_io::DIAG_OPENS.load(std::sync::atomic::Ordering::Relaxed), last);
-        }
-        if n == 301 || n == 501 {
-            crate::dyld::diag_dump_calls();
-        }
-        super::gles_guest::DIAG_STATE_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
-        // fix42: per-draw log for one frame at three phases.
-        super::gles_guest::DIAG_LOG_DRAWS.store(
-            {
-                let w0 = super::gles_guest::DIAG_WORLD_AT.load(std::sync::atomic::Ordering::Relaxed);
-                w0 != 0 && (n == w0 + 60 || n == w0 + 400)
-            },
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        if n >= 100 {
-            // fix40: log every change of the GameImp state (screen stack, queue, flags).
-            static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-            let sp = env.cpu.regs()[13];
-            let mut gi: u32 = 0;
-            for i in 0..2000u32 {
-                let w: u32 = env.mem.read(MutPtr::<u32>::from_bits(sp + i * 4));
-                if w < 0x1000 || w >= 0x4000_0000 || w & 3 != 0 { continue; }
-                let vt: u32 = env.mem.read(MutPtr::<u32>::from_bits(w));
-                if !(0x10d8000..0x1200000).contains(&vt) { continue; }
-                if env.mem.read(MutPtr::<u32>::from_bits(vt - 4)) == 0x111caf0 { gi = w; break; }
-            }
-            if gi != 0 {
-                let rd = |env: &mut Environment, a: u32| -> u32 { env.mem.read(MutPtr::<u32>::from_bits(a)) };
-                let b = rd(env, gi + 0x78);
-                let e = rd(env, gi + 0x7c);
-                let mut desc = String::new();
-                if b >= 0x1000 && e >= b && e - b <= 64 {
-                    let mut p = b;
-                    while p < e {
-                        let s = rd(env, p);
-                        if s >= 0x1000 && s < 0x4000_0000 {
-                            let v2 = rd(env, s);
-                            let cls = rd(env, v2.wrapping_sub(4));
-                            let st = rd(env, s + 0x6c);
-                            desc.push_str(&format!(" [{:#x} st={}]", cls, st));
-                        }
-                        p += 4;
-                    }
-                }
-                let q0 = rd(env, gi + 0xa4);
-                let q1 = rd(env, gi + 0xa8);
-                let flag = rd(env, gi + 0x84) & 0xff;
-                let cd = rd(env, gi + 0x94);
-                let s = format!("stack{} queue={} flag={} cd={:#x}", desc, (q1.wrapping_sub(q0)) / 16, flag, cd);
-                let mut last = LAST.lock().unwrap();
-                if s.contains("0x10e1980") {
-                    let _ = super::gles_guest::DIAG_WORLD_AT.compare_exchange(
-                        0, n, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
-                }
-                if *last != s {
-                    log!("[DIAG-Q] present #{} {}", n, s);
-                    *last = s;
-                }
-            }
-        }
-        if n >= 100 && n % 50 == 0 {
-            use crate::frameworks::opengles::gles_guest as gg;
-            use std::sync::atomic::Ordering::Relaxed;
-            let r = env.cpu.regs();
-            let sp = r[13];
-            let mut cls: u32 = 0;
-            let mut scr: u32 = 0;
-            for i in 0..2000u32 {
-                let w: u32 = env.mem.read(MutPtr::<u32>::from_bits(sp + i * 4));
-                if w < 0x1000 || w >= 0x4000_0000 || w & 3 != 0 { continue; }
-                let vt: u32 = env.mem.read(MutPtr::<u32>::from_bits(w));
-                if !(0x10d8000..0x1200000).contains(&vt) { continue; }
-                if env.mem.read(MutPtr::<u32>::from_bits(vt - 4)) == 0x111caf0 {
-                    let b: u32 = env.mem.read(MutPtr::<u32>::from_bits(w + 0x78));
-                    if b >= 0x1000 && b < 0x4000_0000 {
-                        scr = env.mem.read(MutPtr::<u32>::from_bits(b));
-                        if scr >= 0x1000 && scr < 0x4000_0000 {
-                            let v2: u32 = env.mem.read(MutPtr::<u32>::from_bits(scr));
-                            cls = env.mem.read(MutPtr::<u32>::from_bits(v2 - 4));
-                        }
-                    }
-                    break;
-                }
-            }
-            log!("[DIAG-G] present #{} screen {:#x} rtti {:#x} draws {} clears {} fbbinds {} lastfb {}", n, scr, cls, gg::DIAG_DRAWS.swap(0, Relaxed), gg::DIAG_CLEARS.swap(0, Relaxed), gg::DIAG_FBBINDS.swap(0, Relaxed), gg::DIAG_LASTFB.load(Relaxed));
-        }
-        if n >= 100 && n % 50 == 0 {
-            let mut m = crate::environment::DIAG_PC.lock().unwrap();
-            let mut v: Vec<(u32, u32)> = m.iter().map(|(k, c)| (*k, *c)).collect();
-            m.clear();
-            drop(m);
-            v.sort_by(|a, b| b.1.cmp(&a.1));
-            let total: u32 = v.iter().map(|x| x.1).sum();
-            let top: Vec<String> = v.iter().take(10).map(|(k, c)| format!("{:#x}:{}", k << 6, c)).collect();
-            log!("[DIAG-S2] present #{} main-thread pc samples total {} top {}", n, total, top.join(" "));
-        }
-        if n >= 450 && n % 150 == 0 && n <= 1500 {
-            let r = env.cpu.regs();
-            let (sp, fp) = (r[13], r[7]);
-            let mut chain = String::new();
-            let mut f = fp;
-            for _ in 0..40 {
-                if f < 0x1000 || f & 3 != 0 { break; }
-                let lr: u32 = env.mem.read(MutPtr::<u32>::from_bits(f + 4));
-                chain.push_str(&format!(" {:#x}", lr));
-                let next: u32 = env.mem.read(MutPtr::<u32>::from_bits(f));
-                if next <= f { break; }
-                f = next;
-            }
-            log!("[DIAG-K] present #{} fp-chain lrs:{}", n, chain);
-            let mut scan = String::new();
-            for i in 0..600u32 {
-                let v: u32 = env.mem.read(MutPtr::<u32>::from_bits(sp + i * 4));
-                if (0x4000..0x10d8000).contains(&v) && v & 1 == 1 {
-                    scan.push_str(&format!(" {:#x}", v));
-                }
-            }
-            log!("[DIAG-K] present #{} stack-scan text addrs:{}", n, scan);
-            if n == 450 || n == 900 || n == 1500 || n == 2000 {
-                let rd = |env: &mut Environment, a: u32| -> u32 { env.mem.read(MutPtr::<u32>::from_bits(a)) };
-                let ok = |a: u32| a >= 0x1000 && a < 0x4000_0000 && a & 3 == 0;
-                let mut game: u32 = 0;
-                for i in 0..2000u32 {
-                    let w = rd(env, sp + i * 4);
-                    if !ok(w) { continue; }
-                    let vt = rd(env, w);
-                    if !(0x10d8000..0x1200000).contains(&vt) { continue; }
-                    if rd(env, vt - 4) == 0x111caf0 { game = w; break; }
-                }
-                log!("[DIAG-K] GameImp this = {:#x}", game);
-                if game != 0 {
-                    let mut s = String::new();
-                    for off in (0x70..0xe0u32).step_by(4) {
-                        s.push_str(&format!(" +{:#x}={:#x}", off, rd(env, game + off)));
-                    }
-                    log!("[DIAG-K] GameImp fields:{}", s);
-                    let (b, e) = (rd(env, game + 0x78), rd(env, game + 0x7c));
-                    let mut p = b;
-                    while p < e && p < b + 0x40 && ok(p) {
-                        let scr = rd(env, p);
-                        let vt = rd(env, scr);
-                        let rti = rd(env, vt - 4);
-                        let mut d = String::new();
-                        for off in (0..0x200u32).step_by(4) {
-                            d.push_str(&format!(" {:#x}", rd(env, scr + off)));
-                        }
-                        log!("[DIAG-K] screen {:#x} vt {:#x} rtti {:#x} words:{}", scr, vt, rti, d);
-                        for off in (0..0x200u32).step_by(4) {
-                            let w = rd(env, scr + off);
-                            if !(0x1000000..0x4000_0000).contains(&w) { continue; }
-                            let mut t = String::new();
-                            for k in 0..160u32 {
-                                let c: u8 = env.mem.read(MutPtr::<u8>::from_bits(w + k));
-                                if c == 0 { break; }
-                                if !(0x20..0x7f).contains(&c) { t.clear(); break; }
-                                t.push(c as char);
-                            }
-                            if t.len() >= 4 {
-                                log!("[DIAG-K] screen {:#x} +{:#x} str {:?}", scr, off, t);
-                            }
-                        }
-                        p += 4;
-                    }
-                }
-            }
-        }
-        if n >= 600 && n % 600 == 0 {
-            let r = env.cpu.regs();
-            log!("[DIAG-T] present #{}: current_thread {} pc {:#x} lr {:#x} sp {:#x}", n, env.current_thread, r[15], r[14], r[13]);
-            for (i, t) in env.threads.iter().enumerate() {
-                log!("[DIAG-T]   thread {} active {} blocked_by {:?}", i, t.active, t.blocked_by);
-            }
-            if n == 1200 || n == 2400 {
-                crate::dyld::diag_dump_calls();
-            }
-        }
-    }
 
     let use_ios_es2_direct_path = cfg!(target_os = "ios")
         && env.options.ios_es2_direct_present
@@ -1168,27 +947,6 @@ unsafe fn read_renderbuffer(gles: &mut dyn GLES, mut pixel_buffer: Vec<u8>) -> (
     );
     pixel_buffer.set_len(size);
 
-    // [DIAG] Report whether the read-back frame has content.
-    let nonzero = pixel_buffer.iter().filter(|&&b| b != 0).count();
-    {
-        static DIAG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n < 5 || n % 600 == 0 {
-            let mid = (size / 2) & !3;
-            log!(
-                "[DIAG] read_renderbuffer #{}: {}x{}, nonzero bytes {}, centre px {:?}, old_fb {}",
-                n, width, height, nonzero, &pixel_buffer[mid..mid + 4], old_framebuffer
-            );
-            if n == 600 || n == 1800 {
-                crate::paths::diag_save_frame(
-                    &format!("diag_renderbuffer_{}.bmp", n),
-                    width_u32,
-                    height_u32,
-                    &pixel_buffer,
-                );
-            }
-        }
-    }
     // Clean up the framebuffer object since we no longer need it.
     gles.DeleteFramebuffersOES(1, &src_framebuffer);
 
@@ -2821,17 +2579,6 @@ pub fn present_pixels_via_guest_context(
         if texture == 0 {
             gles.GenTextures(1, &mut texture);
         }
-        {
-            static DIAG_PP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let n = DIAG_PP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n < 6 || n % 600 == 0 {
-                let is_fb = gles.IsFramebufferOES(drawable_framebuffer);
-                let status = gles.CheckFramebufferStatusOES(gles11::FRAMEBUFFER_OES);
-                log!("[DIAG-PP] #{} drawable_fb {} isFB {} old_fb {} status {:#x} window_host_fb {}",
-                     n, drawable_framebuffer, is_fb, old_framebuffer,
-                     status, 0u32);
-            }
-        }
         gles.BindTexture(gles11::TEXTURE_2D, texture);
         if (old_w, old_h) != (width, height) {
             gles.TexParameteri(gles11::TEXTURE_2D, gles11::TEXTURE_MIN_FILTER, gles11::LINEAR as _);
@@ -2866,18 +2613,4 @@ pub fn present_pixels_via_guest_context(
     std::mem::drop(gles_boxed);
     env.window.as_ref().unwrap().swap_window();
     true
-}
-
-pub static DIAG_TAP_NO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub static DIAG_TAP_COUNTDOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Diagnostic: a touch-down schedules a frame capture 30 presents later.
-pub fn diag_tap() {
-    use std::sync::atomic::Ordering::Relaxed;
-    let k = DIAG_TAP_NO.fetch_add(1, Relaxed) + 1;
-    DIAG_TAP_COUNTDOWN.store(30, Relaxed);
-    log!("[DIAG-TAP] touch down #{}", k);
-    if k == 99999 {
-        crate::environment::DIAG_STEP.store(true, Relaxed);
-    }
 }

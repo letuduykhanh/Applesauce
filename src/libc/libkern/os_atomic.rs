@@ -24,18 +24,6 @@ fn OSAtomicAdd32(env: &mut Environment, amount: i32, value_ptr: MutPtr<i32>) -> 
 }
 
 fn OSAtomicAdd32Barrier(env: &mut Environment, amount: i32, value_ptr: MutPtr<i32>) -> i32 {
-    if (0x36479e80..0x36479ea0).contains(&value_ptr.to_bits()) {
-        let r = env.cpu.regs();
-        let mut st = String::new();
-        for i in 0..40u32 {
-            let w: u32 = env.mem.read(crate::mem::ConstPtr::<u32>::from_bits(r[13] + i * 4));
-            st.push_str(&format!(" {:x}", w));
-        }
-        log!(
-            "[DIAG-AT] OSAtomicAdd32 amount={} ptr={:#x} old={:#x} lr={:#x} r4-r7={:x?} sp={:#x} stack:{}",
-            amount, value_ptr.to_bits(), env.mem.read(value_ptr), r[14], &r[4..8], r[13], st
-        );
-    }
     let new = env.mem.read(value_ptr).wrapping_add(amount);
     env.mem.write(value_ptr, new);
     new

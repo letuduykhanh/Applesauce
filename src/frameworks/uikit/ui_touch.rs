@@ -287,10 +287,7 @@ pub fn handle_event(env: &mut Environment, event: Event) {
         env.objc.borrow_mut::<UITouchHostObject>(touch).phase = UITouchPhaseStationary;
     }
     match event {
-        Event::TouchesDown(map) => {
-            crate::frameworks::opengles::eagl::diag_tap();
-            handle_touches_down(env, map)
-        }
+        Event::TouchesDown(map) => handle_touches_down(env, map),
         Event::TouchesMove(map) => handle_touches_move(env, map),
         Event::TouchesUp(map) => handle_touches_up(env, map),
         other => {

@@ -681,8 +681,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
-    log!(
-        "[DIAG-F] performSelectorOnMainThread:{} from thread {} (wait={}) — scheduling",
+    log_dbg!(
+        "performSelectorOnMainThread:{} from background thread {} (wait={}) — scheduling",
         sel_name, env.current_thread, wait
     );
     msg![env; this performSelector:sel withObject:arg afterDelay:0.0]
@@ -735,7 +735,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     let arg: id = msg![env; dict objectForKey:arg_key];
     let target_bits = this.to_bits();
     let mut cancelled = false;
-    log!("[DIAG-F] timerFire sel={} target={:?} thread={}", sel_str, this, env.current_thread);
 
     {
         let mut cancelled_performs = CANCELLED_PERFORMS.lock().unwrap();
