@@ -1998,6 +1998,7 @@ unsafe fn present_renderbuffer(env: &mut Environment, context: id) {
     // glEnableClientState / glVertexPointer. Use a small dedicated
     // shader-based presenter instead.
     if gles.is_es2() {
+        let prof = crate::profile::start();
         present_renderbuffer_es2(
             gles,
             drawable_framebuffer,
@@ -2005,8 +2006,11 @@ unsafe fn present_renderbuffer(env: &mut Environment, context: id) {
             rotation_matrix,
             virtual_cursor_visible_at,
         );
+        crate::profile::end_section(prof, "present es2: draw");
         std::mem::drop(gles_boxed);
+        let prof = crate::profile::start();
         env.window.as_ref().unwrap().swap_window();
+        crate::profile::end_section(prof, "present es2: swap_window");
         return;
     }
 
@@ -2148,7 +2152,10 @@ unsafe fn present_renderbuffer(env: &mut Environment, context: id) {
     // critical path of the frame, so spending a few hundred microseconds
     // ensuring correctness is fine. (And on lenient drivers glFinish on
     // an already-flushed pipeline is essentially free.)
+    let prof = crate::profile::start();
     gles.Finish();
+    crate::profile::end_section(prof, "present es1: Finish");
+    let prof = crate::profile::start();
     gles.CopyTexImage2D(
         gles11::TEXTURE_2D,
         0,
@@ -2159,6 +2166,7 @@ unsafe fn present_renderbuffer(env: &mut Environment, context: id) {
         height,
         0,
     );
+    crate::profile::end_section(prof, "present es1: CopyTexImage2D");
     {
         static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2428,6 +2436,7 @@ unsafe fn present_renderbuffer(env: &mut Environment, context: id) {
     // ES 2.0 backend. So just drop the clear/restore entirely on the
     // remaining (non-ES2) path. See LEGO Ninjago: Spinjitzu Scavenger Hunt.
 
+    let prof = crate::profile::start();
     draw_present_quad_preserving_state(
         gles,
         trace_gl_errors,
@@ -2436,6 +2445,7 @@ unsafe fn present_renderbuffer(env: &mut Environment, context: id) {
         rotation_matrix,
         virtual_cursor_visible_at,
     );
+    crate::profile::end_section(prof, "present es1: draw quad");
 
     // Clean up the texture
     gles.DeleteTextures(1, &texture);
@@ -2449,7 +2459,9 @@ unsafe fn present_renderbuffer(env: &mut Environment, context: id) {
 
     // SDL2's documentation warns 0 should be bound to the draw framebuffer
     // when swapping the window, so this is the perfect moment.
+    let prof = crate::profile::start();
     env.window.as_ref().unwrap().swap_window();
+    crate::profile::end_section(prof, "present es1: swap_window");
 
     let mut gles_boxed = gles_ctx.make_current(env.window.as_mut().unwrap());
     let gles = gles_boxed.as_mut();

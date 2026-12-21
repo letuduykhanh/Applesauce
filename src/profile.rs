@@ -29,6 +29,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 struct State {
     window_start: Instant,
     cpu_start: Duration,
+    thread_cpu_start: Duration,
     frames_start: u32,
     guest_ns: u64,
     host_ns: u64,
@@ -47,6 +48,7 @@ impl State {
         State {
             window_start: Instant::now(),
             cpu_start: process_cpu_time(),
+            thread_cpu_start: thread_cpu_time(),
             frames_start: crate::gles::present::GAME_FRAMES.load(Relaxed),
             guest_ns: 0,
             host_ns: 0,
@@ -175,6 +177,7 @@ pub fn report_if_due(name: impl Fn(u32) -> Option<&'static str>) {
     }
     let wall_ns = wall.as_nanos() as f64;
     let cpu = process_cpu_time().saturating_sub(s.cpu_start);
+    let thread_cpu = thread_cpu_time().saturating_sub(s.thread_cpu_start);
     let frames = crate::gles::present::GAME_FRAMES.load(Relaxed).wrapping_sub(s.frames_start);
     let guest_pct = s.guest_ns as f64 / wall_ns * 100.0;
     let host_pct = s.host_ns as f64 / wall_ns * 100.0;
@@ -191,6 +194,11 @@ pub fn report_if_due(name: impl Fn(u32) -> Option<&'static str>) {
         frames as f64 / secs,
         s.slices as f64 / secs / 1000.0,
         s.guest_ticks as f64 / guest_secs / 1e6,
+    );
+    log!(
+        "[PROF]   emulator thread CPU {:.0}% of one core | other threads (GL driver, audio, ...) {:.0}%",
+        thread_cpu.as_secs_f64() / secs * 100.0,
+        cpu.saturating_sub(thread_cpu).as_secs_f64() / secs * 100.0,
     );
     let mut top: Vec<(u32, u64, u32)> = s
         .per_function
@@ -227,6 +235,16 @@ pub fn report_if_due(name: impl Fn(u32) -> Option<&'static str>) {
         s.fast_method_calls as f64 / secs,
     );
     *s = State::new();
+}
+
+/// CPU time used by the calling thread so far. The hooks run on the emulator
+/// thread, so this is the emulator thread's share of [process_cpu_time].
+fn thread_cpu_time() -> Duration {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 {
+        return Duration::ZERO;
+    }
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
 /// User plus system CPU time used by this process so far.
