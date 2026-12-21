@@ -588,6 +588,7 @@ impl Dyld {
         ns_string::register_constant_strings(&bins[0], mem, objc);
 
         self.patch_ctw_lexical_cast_float(bundle, mem);
+        Self::patch_ctw_logic_rate(bundle, mem);
 
         // Warlords and Autumn Dynasty keep the real C++ throw path, so the
         // `__throw_*` and `_S_construct` patches below stay off for them.
@@ -1870,6 +1871,36 @@ impl Dyld {
         mem.write(Ptr::<u16, true>::from_bits(ADDR + 2), 0xf000);
         mem.write(Ptr::<u32, true>::from_bits(ADDR + 4), stub.addr_with_thumb_bit());
         log!("Patched CTW boost::lexical_cast<float,std::string> with a host parser.");
+    }
+
+    /// Autumn Dynasty: Warlords (com.touchdimensions.CTW) runs its game logic
+    /// in a fixed-timestep loop (`GameImp::Update(float, float)`) whose rate is
+    /// the int global at 0x111c8b0, initialised to 30 and read only there. The
+    /// loop passes the step (1/rate) to the components as their time delta, so
+    /// the logic is time-based and the game renders once per step. At 30 the
+    /// game therefore presents on every second 60 Hz display-link tick. Raise
+    /// the rate to 60 when the 60 fps limit is selected; leave it at 30 for the
+    /// 30 fps limit. Skipped unless the global still holds the known value 30.
+    fn patch_ctw_logic_rate(bundle: &bundle::Bundle, mem: &mut Mem) {
+        const ADDR: u32 = 0x111c8b0;
+        if bundle.bundle_identifier() != "com.touchdimensions.CTW" {
+            return;
+        }
+        let wants_60 = std::env::var("TOUCHHLE_FPS_LIMIT")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .map_or(true, |v| v > 30.0);
+        if !wants_60 {
+            return;
+        }
+        let ptr = Ptr::<u32, true>::from_bits(ADDR);
+        let current: u32 = mem.read(ptr);
+        if current != 30 {
+            log!("Warning: CTW logic rate global is {}, not 30; not patching.", current);
+            return;
+        }
+        mem.write(ptr, 60);
+        log!("Patched CTW game logic rate from 30 to 60 steps per second.");
     }
 
     pub fn create_guest_function(
