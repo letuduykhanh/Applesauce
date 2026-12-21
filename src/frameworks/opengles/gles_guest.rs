@@ -2362,6 +2362,10 @@ fn glGenFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: MutPtr<
 /// Guests such as Ogre on iOS bind framebuffer name 1 for the screen, because on a real
 /// device the window framebuffer is always 1; here name 1 belongs to the host window.
 static GUEST_WINDOW_FB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Forget the previous game's window framebuffer name (the GL context is new).
+pub fn reset_process_state() {
+    GUEST_WINDOW_FB.store(0, std::sync::atomic::Ordering::Relaxed);
+}
 fn glGenRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: MutPtr<GLuint>) {
     if env
         .framework_state

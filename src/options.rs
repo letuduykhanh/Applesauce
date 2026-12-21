@@ -167,7 +167,14 @@ impl Default for Options {
             preferred_languages: None,
             headless: false,
             print_fps: false,
-            fps_limit: Some(60.0), // Original iPhone is 60Hz and uses v-sync,
+            // The iOS host sets TOUCHHLE_FPS_LIMIT (30 or 60) from its setting.
+            fps_limit: Some(
+                std::env::var("TOUCHHLE_FPS_LIMIT")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|&v| v > 0.0)
+                    .unwrap_or(60.0),
+            ), // Original iPhone is 60Hz and uses v-sync,
             force_composition: false,
             prefer_gles2_context: false,
             network_access: false,

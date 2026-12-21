@@ -204,46 +204,126 @@ pub fn find_fullscreen_eagl_layer(env: &mut Environment) -> id {
         let screen: id = msg_class![env; UIScreen mainScreen];
         msg![env; screen bounds]
     };
+    let (screen_w, screen_h) = (screen_bounds.size.width, screen_bounds.size.height);
 
     let mut layer: id = msg![env; top_window layer];
+    // Set once a layer turned a quarter turn: its descendants are then laid out
+    // in landscape, in the turned layer's own coordinate space.
+    let mut turned = false;
 
     loop {
         // assert!(layer != nil);
 
         let layer_host_obj: &CALayerHostObject = env.objc.borrow(layer);
+        let (bw, bh) = (layer_host_obj.bounds.size.width, layer_host_obj.bounds.size.height);
+        let (px, py) = (layer_host_obj.position.x, layer_host_obj.position.y);
+        let t = layer_host_obj.affine_transform;
+        let (ta, tb, tc, td, ttx, tty) = (t.a, t.b, t.c, t.d, t.tx, t.ty);
 
-        if layer_host_obj.bounds.size != screen_bounds.size
+        // A landscape game fills the portrait screen by turning a landscape
+        // layer a quarter turn about the screen centre; the window's rotation
+        // is applied when presenting. Accept that, besides a plain
+        // screen-sized layer.
+        let (space_w, space_h) = if turned { (screen_h, screen_w) } else { (screen_w, screen_h) };
+        let upright = bw == space_w && bh == space_h && t.is_identity();
+        let quarter_turn = !turned
+            && bw == screen_h
+            && bh == screen_w
+            && ta.abs() < 1e-3
+            && td.abs() < 1e-3
+            && (tb.abs() - 1.0).abs() < 1e-3
+            && (tc.abs() - 1.0).abs() < 1e-3
+            && ttx.abs() < 1e-3
+            && tty.abs() < 1e-3;
+        let at_center = px == space_w / 2.0 && py == space_h / 2.0;
+
+        if !(upright || quarter_turn)
+            || !at_center
             || layer_host_obj.bounds.origin != (CGPoint { x: 0.0, y: 0.0 })
             || layer_host_obj.anchor_point != (CGPoint { x: 0.5, y: 0.5 })
-            || layer_host_obj.position
-                != (CGPoint {
-                    x: screen_bounds.size.width / 2.0,
-                    y: screen_bounds.size.height / 2.0,
-                })
             || layer_host_obj.hidden
             || layer_host_obj.opacity != 1.0
-            || !layer_host_obj.affine_transform.is_identity()
         {
+            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let opacity = layer_host_obj.opacity;
+                let hidden = layer_host_obj.hidden;
+                log!(
+                    "find_fullscreen_eagl_layer: rejected layer {:?}: bounds {}x{} (screen {}x{}), position ({}, {}), opacity {}, transform [{} {} {} {} {} {}], hidden {}, inside a turned layer {}",
+                    layer, bw, bh, screen_w, screen_h, px, py, opacity, ta, tb, tc, td, ttx, tty, hidden, turned
+                );
+            }
             return nil;
         }
+        turned |= quarter_turn;
 
-        if let Some(&next) = layer_host_obj.sublayers.last() {
+        // The topmost sublayer that draws anything. A game often leaves an
+        // empty full-screen view above its GL view (for touches or overlays),
+        // and that must not hide the GL layer from this search.
+        let sublayers = layer_host_obj.sublayers.clone();
+        if let Some(next) = sublayers.into_iter().rev().find(|&l| !draws_nothing(env, l)) {
             layer = next;
         } else {
             break;
         }
     }
 
-    if !env.objc.borrow::<CALayerHostObject>(layer).opaque {
-        return nil;
-    }
-
+    // Many games never set `opaque` on their CAEAGLLayer. The layer covers the
+    // whole screen over a black window, so presenting it directly differs from
+    // compositing only where the game writes alpha below 1, which a game that
+    // wants the screen filled does not do. Requiring `opaque` forced those
+    // games onto the slow readback path.
     let ca_eagl_layer_class: Class = msg_class![env; CAEAGLLayer class];
     if !msg![env; layer isKindOfClass:ca_eagl_layer_class] {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let class: Class = msg![env; layer class];
+            let name = env.objc.get_class_name(class).to_owned();
+            log!("find_fullscreen_eagl_layer: topmost full-screen layer {:?} is a {}, not a CAEAGLLayer", layer, name);
+        }
         return nil;
     }
 
     layer
+}
+
+/// A plain layer with nothing to draw: no content, no visible background or
+/// border, no sublayers, nothing waiting to be drawn.
+fn draws_nothing(env: &mut Environment, layer: id) -> bool {
+    // A GL layer draws through its renderbuffer, not through any of the
+    // properties checked below.
+    let ca_eagl_layer_class: Class = msg_class![env; CAEAGLLayer class];
+    if msg![env; layer isKindOfClass:ca_eagl_layer_class] {
+        return false;
+    }
+    let obj = env.objc.borrow::<CALayerHostObject>(layer);
+    let clear_background = match &obj.background_color {
+        None => true,
+        Some(color) => color.a == 0.0,
+    };
+    let border_width = obj.border_width;
+    obj.hidden
+        || (obj.sublayers.is_empty()
+            && obj.contents == nil
+            && obj.background_pattern_cg_image == nil
+            && obj.presented_pixels.is_none()
+            && obj.cg_context.is_none()
+            && obj.gles_texture.is_none()
+            && !obj.needs_display
+            && clear_background
+            && border_width == 0.0)
+}
+
+/// Whether the layer found by [find_fullscreen_eagl_layer] is wider than tall,
+/// that is a landscape layer turned into the portrait screen. The game has
+/// already drawn it in display orientation, so it must not be turned again.
+pub fn is_landscape_layer(env: &mut Environment, layer: id) -> bool {
+    if layer == nil {
+        return false;
+    }
+    let bounds = env.objc.borrow::<CALayerHostObject>(layer).bounds;
+    let (w, h) = (bounds.size.width, bounds.size.height);
+    w > h
 }
 
 // =========================================================================

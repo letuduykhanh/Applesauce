@@ -370,6 +370,14 @@ const UA_HANDLER_FRAME: u32 = 4;
 static SJLJ_HEADS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 static SJLJ_CONTEXT_CELL: Mutex<u32> = Mutex::new(0);
 
+/// Forget guest addresses and handlers from a previous game in this process.
+/// A new `Environment` has a fresh guest memory, so these would point into it.
+pub fn reset_process_state() {
+    ATEXIT_HANDLERS.lock().unwrap().clear();
+    SJLJ_HEADS.lock().unwrap().clear();
+    *SJLJ_CONTEXT_CELL.lock().unwrap() = 0;
+}
+
 fn sjlj_head(thread: usize) -> u32 {
     let heads = SJLJ_HEADS.lock().unwrap();
     heads.iter().find(|(t, _)| *t == thread).map_or(0, |(_, h)| *h)

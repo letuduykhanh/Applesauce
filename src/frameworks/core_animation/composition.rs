@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 pub(super) struct State {
     texture_framebuffer: Option<(GLuint, GLuint)>,
     recomposite_next: Option<Instant>,
+    /// Game frame count and time of the last composite forced by a present.
+    last_forced: Option<(u32, Instant)>,
     fps_counter: Option<FpsCounter>,
     misc_gl_objects: Option<MiscGlObjects>,
 }
@@ -87,20 +89,24 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         return None;
     }
 
-    if env.options.print_fps || cfg!(target_os = "ios") {
-        env.framework_state
-            .core_animation
-            .composition
-            .fps_counter
-            .get_or_insert_with(FpsCounter::start)
-            .count_frame(
-                format_args!("Core Animation compositor"),
-                env.options.print_fps,
-            );
-    }
-
     let now = Instant::now();
     let interval = 1.0 / 60.0; // 60Hz
+
+    // A composite forced by a presented game frame already shows everything.
+    // A timer-driven one right after it, with no new game frame, would repeat
+    // the same costly readback for nothing. Only skip while frames keep coming.
+    let game_frames = crate::gles::present::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    if !force {
+        if let Some((frames, at)) = env.framework_state.core_animation.composition.last_forced {
+            if frames == game_frames && now.duration_since(at) < Duration::from_millis(100) {
+                log_dbg!("Skipping composite: no new game frame since the last forced one");
+                return Some(now + Duration::from_secs_f64(interval));
+            }
+        }
+    } else {
+        env.framework_state.core_animation.composition.last_forced = Some((game_frames, now));
+    }
+
     let new_recomposite_next = if let Some(recomposite_next) = env
         .framework_state
         .core_animation
@@ -141,6 +147,19 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         .core_animation
         .composition
         .recomposite_next = new_recomposite_next;
+
+    // Count only real composites, not calls that returned early above.
+    if env.options.print_fps || cfg!(target_os = "ios") {
+        env.framework_state
+            .core_animation
+            .composition
+            .fps_counter
+            .get_or_insert_with(FpsCounter::start_secondary)
+            .count_frame(
+                format_args!("Core Animation compositor"),
+                env.options.print_fps,
+            );
+    }
 
     let window_layers: Vec<id> = windows
         .into_iter()
@@ -423,6 +442,7 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     // the internal one, so read the composited frame back and present it
     // through the guest context (see `present_pixels_via_guest_context`).
     let mut frame_pixels: Vec<u8> = Vec::new();
+    let prof = crate::profile::start();
     if cfg!(target_os = "ios") {
         let size = (fb_width as usize) * (fb_height as usize) * 4;
         frame_pixels = vec![0u8; size];
@@ -441,7 +461,9 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     }
 
     std::mem::drop(gles);
+    crate::profile::end_section(prof, "compositor Finish+glReadPixels");
     if cfg!(target_os = "ios") {
+        let prof = crate::profile::start();
         let presented = crate::frameworks::opengles::present_pixels_via_guest_context(
             env,
             &frame_pixels,
@@ -451,6 +473,7 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
             present_frame_args.1,
             present_frame_args.2,
         );
+        crate::profile::end_section(prof, "compositor present_pixels_via_guest_context");
         if presented {
             animation_state.update_started_and_finished_animations(env);
             return new_recomposite_next;

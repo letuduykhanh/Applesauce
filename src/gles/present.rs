@@ -9,30 +9,70 @@
 use super::gles11_raw as gles11; // constants and types only
 use super::GLES;
 use crate::matrix::Matrix;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+/// Milliseconds (since [PROCESS_START]) when a primary counter last reported.
+static LAST_PRIMARY_REPORT_MS: AtomicU64 = AtomicU64::new(0);
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+/// A secondary counter reports only if no primary one has for this long.
+const SECONDARY_QUIET_MS: u64 = 2500;
+
+fn now_ms() -> u64 {
+    PROCESS_START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Frames counted by primary counters, i.e. frames the game itself presented.
+pub static GAME_FRAMES: AtomicU32 = AtomicU32::new(0);
 
 pub struct FpsCounter {
     time: std::time::Instant,
     frames: u32,
+    /// A primary counter counts frames the game presents (an EAGL context). A
+    /// secondary one counts compositor passes and only supplies the displayed
+    /// FPS when no primary counter has, so the two never alternate on screen.
+    primary: bool,
 }
 impl FpsCounter {
     pub fn start() -> Self {
         FpsCounter {
             time: Instant::now(),
             frames: 0,
+            primary: true,
+        }
+    }
+
+    pub fn start_secondary() -> Self {
+        FpsCounter {
+            primary: false,
+            ..Self::start()
         }
     }
 
     pub fn count_frame(&mut self, label: std::fmt::Arguments<'_>, log_output: bool) {
         self.frames += 1;
-        crate::debug::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::debug::FRAMES.fetch_add(1, Ordering::Relaxed);
+        if self.primary {
+            GAME_FRAMES.fetch_add(1, Ordering::Relaxed);
+        }
         let now = Instant::now();
         let duration = now - self.time;
         if duration >= Duration::from_secs(1) {
             self.time = now;
             let fps = std::mem::take(&mut self.frames) as f32 / duration.as_secs_f32();
             #[cfg(target_os = "ios")]
-            crate::report_host_fps(fps);
+            {
+                let now = now_ms();
+                if self.primary {
+                    LAST_PRIMARY_REPORT_MS.store(now, Ordering::Relaxed);
+                    crate::report_host_fps(fps);
+                } else if now.saturating_sub(LAST_PRIMARY_REPORT_MS.load(Ordering::Relaxed))
+                    > SECONDARY_QUIET_MS
+                {
+                    crate::report_host_fps(fps);
+                }
+            }
             if log_output {
                 echo!("touchHLE: {} FPS: {:.2}", label, fps);
             }

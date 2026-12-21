@@ -261,6 +261,10 @@ impl Environment {
     ) -> Result<Environment, String> {
         let startup_time = Instant::now();
         crate::debug::configure(&options);
+        crate::profile::init();
+        // A process may run several games in turn; drop what the last one left.
+        crate::frameworks::opengles::reset_process_state();
+        crate::libc::cxxabi::reset_process_state();
         let launched_bundle_id = bundle.bundle_identifier().to_owned();
 
         if launched_bundle_id == "at.source.potato.full" {
@@ -1474,6 +1478,7 @@ impl Environment {
                 return;
             }
             crate::debug::service(&self);
+            crate::profile::report_if_due(|i| self.dyld.linked_host_function_name(i));
 
             if stepping {
                 self.remaining_ticks = None;
@@ -2054,7 +2059,15 @@ impl Environment {
                             svc_pc,
                             svc,
                         ) {
+                            let prof = crate::profile::start();
                             f.call_from_guest(self);
+                            if svc >= dyld::Dyld::SVC_LINKED_FUNCTIONS_BASE {
+                                crate::profile::end_host(
+                                    prof,
+                                    (svc & !dyld::Dyld::SVC_LAZY_LINK_RET_FLAG)
+                                        - dyld::Dyld::SVC_LINKED_FUNCTIONS_BASE,
+                                );
+                            }
 
                             // ORIGINAL LOGIC MERGED: Stack zeroing
                             if svc & dyld::Dyld::SVC_LAZY_LINK_RET_FLAG == 0 {
@@ -2141,7 +2154,16 @@ impl Environment {
                 .remaining_ticks
                 .is_none_or(|remaining_ticks| remaining_ticks > 0)
             {
+                let prof = crate::profile::start();
+                let ticks_before = self.remaining_ticks;
                 let state = self.cpu.run_or_step(&mut self.mem, self.remaining_ticks.as_mut());
+                crate::profile::end_guest(
+                    prof,
+                    match (ticks_before, self.remaining_ticks) {
+                        (Some(before), Some(after)) => before.saturating_sub(after),
+                        _ => 0,
+                    },
+                );
                 match self.handle_cpu_state(state) {
                     ThreadNextAction::Continue => {}
                     ThreadNextAction::ReturnToHost => return,

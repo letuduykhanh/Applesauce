@@ -586,7 +586,16 @@ Type mismatch when sending message {} to {:?}!
                                 }
                             }
                         }
-                        host_imp.call_from_guest(env)
+                        let prof = crate::profile::start();
+                        let prof_class = prof.is_some().then(|| name.clone());
+                        host_imp.call_from_guest(env);
+                        crate::profile::end_method(prof, || {
+                            format!(
+                                "{} {}",
+                                prof_class.unwrap_or_default(),
+                                selector.as_str(&env.mem)
+                            )
+                        });
                     }
                     // We can't create a new stack frame, because that would
                     // interfere with pass-through of stack arguments.

@@ -13,6 +13,12 @@ mod eagl;
 pub use eagl::present_pixels_via_guest_context;
 mod gles_guest;
 
+/// Reset process-wide OpenGL ES state left by a previous game.
+pub fn reset_process_state() {
+    gles_guest::reset_process_state();
+    eagl::reset_process_state();
+}
+
 use touchHLE_gl_bindings::gles11::types::{GLenum, GLint, GLsizei, GLuint};
 
 use crate::mem::ConstPtr;

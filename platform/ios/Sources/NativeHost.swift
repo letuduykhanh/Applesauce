@@ -531,7 +531,10 @@ private final class GameControlsViewController: UIViewController {
     /// through everywhere outside this view.
     private(set) lazy var controlsStack: UIStackView = {
         let stack = UIStackView(arrangedSubviews: [exitButton])
-        stack.axis = .horizontal
+        // Vertical at the right edge: a landscape game leaves dark bars at the
+        // sides of the screen, so the controls sit there and cover no game UI.
+        stack.axis = .vertical
+        stack.alignment = .trailing
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         return stack
@@ -636,19 +639,18 @@ private final class GameControlsViewController: UIViewController {
         view.addSubview(controlsStack)
         NSLayoutConstraint.activate([
             controlsStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
-            controlsStack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            // The screen edge, not the safe area: the dark bar is wide, and the
+            // controls belong at its far side, clear of the game picture.
+            controlsStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
             exitButton.widthAnchor.constraint(equalToConstant: 48),
             exitButton.heightAnchor.constraint(equalToConstant: 48)
         ])
 
         guard UserDefaults.standard.bool(forKey: "showFPSOverlay") else { return }
 
-        view.addSubview(fpsIndicator)
-        NSLayoutConstraint.activate([
-            fpsIndicator.centerYAnchor.constraint(equalTo: controlsStack.centerYAnchor),
-            fpsIndicator.trailingAnchor.constraint(equalTo: controlsStack.leadingAnchor, constant: -8),
-            fpsIndicator.heightAnchor.constraint(equalToConstant: 48)
-        ])
+        // One column: FPS, debugger, exit.
+        controlsStack.insertArrangedSubview(fpsIndicator, at: 0)
+        fpsIndicator.heightAnchor.constraint(equalToConstant: 48).isActive = true
 
         updateFPS()
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -1443,9 +1445,22 @@ private struct CoreChoiceRow: View {
 private struct DeveloperToolsView: View {
     @AppStorage("showFPSOverlay") private var showFPSOverlay = false
     @AppStorage("debugOverlay") private var debugOverlay = false
+    @AppStorage("fpsLimit") private var fpsLimit = 60
 
     var body: some View {
         Form {
+            Section {
+                Picker("Frame Rate Limit", selection: $fpsLimit) {
+                    Text("30 FPS").tag(30)
+                    Text("60 FPS").tag(60)
+                }
+                .pickerStyle(.segmented)
+            } header: {
+                Text("Frame Rate")
+            } footer: {
+                Text("30 FPS runs cooler and saves battery; 60 FPS is smoother. Applies the next time a game starts.")
+            }
+
             Section {
                 Toggle("Show FPS During Games", isOn: $showFPSOverlay)
             } header: {

@@ -707,6 +707,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             renderbuffer,
             drawable,
         );
+        let prof = crate::profile::start();
         let pixels_vec = get_pixels_vec_for_presenting(env, drawable);
         // re-borrow
         let read_result = {
@@ -730,13 +731,16 @@ pub const CLASSES: ClassExports = objc_classes! {
                 }
             }
         };
+        crate::profile::end_section(prof, "present: read_renderbuffer");
         let Some((pixels_vec, width, height)) = read_result else {
             if let Some(sleep_for) = sleep_for {
                 env.sleep(sleep_for);
             }
             return false;
         };
+        let prof = crate::profile::start();
         present_pixels(env, drawable, pixels_vec, width, height);
+        crate::profile::end_section(prof, "present: present_pixels");
 
         // The slow path stores the freshly rendered frame in `presented_pixels`
         // on the drawable, but the *screen* is only updated when the Core
@@ -755,12 +759,16 @@ pub const CLASSES: ClassExports = objc_classes! {
         // so the compositor's 60Hz throttle doesn't suppress this tick;
         // recomposite_if_necessary still updates its internal scheduler so
         // NSRunLoop-driven ticks remain rate-limited.
+        let prof = crate::profile::start();
         crate::frameworks::core_animation::recomposite_if_necessary(env, true);
+        crate::profile::end_section(prof, "present: recomposite (whole)");
     }
 
+    let prof = crate::profile::start();
     if let Some(sleep_for) = sleep_for {
         env.sleep(sleep_for);
     }
+    crate::profile::end_section(prof, "present: framerate-limiter sleep");
 
     true
 }
@@ -1877,6 +1885,10 @@ unsafe fn present_renderbuffer(env: &mut Environment, context: id) {
         && crate::frameworks::core_animation::ca_eagl_layer::find_fullscreen_eagl_layer(env) == nil
         && env.objc.borrow::<EAGLContextHostObject>(context).api == kEAGLRenderingAPIOpenGLES2;
 
+    let fullscreen_layer = crate::frameworks::core_animation::ca_eagl_layer::find_fullscreen_eagl_layer(env);
+    let is_landscape_fullscreen =
+        crate::frameworks::core_animation::ca_eagl_layer::is_landscape_layer(env, fullscreen_layer);
+
     let rotation_override = env.options.present_rotation_override;
     let rotation_matrix = if let Some(degrees) = rotation_override {
         crate::matrix::Matrix::<2>::z_rotation((degrees as f32).to_radians())
@@ -1885,7 +1897,7 @@ unsafe fn present_renderbuffer(env: &mut Environment, context: id) {
             "TOUCHHLE_DISABLE_PRESENT_ROTATION=1: presenting EAGL renderbuffer without texture rotation"
         );
         crate::matrix::Matrix::<2>::identity()
-    } else if is_ios_es2_override_path {
+    } else if is_ios_es2_override_path || is_landscape_fullscreen {
         log_once!(
             "iOS ES2 direct presenter: guest frame is already in display orientation, not rotating."
         );
@@ -2523,6 +2535,13 @@ thread_local! {
     /// while it is being presented through the guest context, and its size.
     static GUEST_PRESENT_TEXTURE: std::cell::Cell<(GLuint, u32, u32)> =
         const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// Forget the present texture of a previous game: it belonged to a destroyed
+/// GL context, and reusing its name and size skips the filter setup, which
+/// leaves the new context's texture incomplete (a white screen).
+pub fn reset_process_state() {
+    GUEST_PRESENT_TEXTURE.with(|c| c.set((0, 0, 0)));
 }
 
 /// Presents an already-composited RGBA frame through the calling thread's

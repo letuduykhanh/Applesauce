@@ -31,6 +31,7 @@ mod audio;
 mod bundle;
 mod cpu;
 mod debug;
+mod profile;
 mod dyld;
 mod environment;
 mod font;
