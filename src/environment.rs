@@ -265,7 +265,6 @@ impl Environment {
         // A process may run several games in turn; drop what the last one left.
         crate::frameworks::opengles::reset_process_state();
         crate::libc::cxxabi::reset_process_state();
-        crate::gles::present::refresh_edge_fill();
         let launched_bundle_id = bundle.bundle_identifier().to_owned();
 
         if launched_bundle_id == "at.source.potato.full" {

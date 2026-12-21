@@ -1309,7 +1309,6 @@ private struct GameCard: View {
 private struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("scaleHack") private var scaleHack = 2
-    @AppStorage("edgeFill") private var edgeFill = false
     @AppStorage("orientation") private var orientation = 0
     @AppStorage("networkAccess") private var networkAccess = false
     @AppStorage("analogTilt") private var analogTilt = true
@@ -1343,8 +1342,6 @@ private struct SettingsView: View {
                         Text("3×").tag(3)
                         Text("4×").tag(4)
                     }
-
-                    Toggle("Fill Side Bars", isOn: $edgeFill)
 
                     Picker("Starting Orientation", selection: $orientation) {
                         Text("Automatic").tag(OrientationSetting.automatic)
