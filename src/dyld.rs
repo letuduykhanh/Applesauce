@@ -589,6 +589,7 @@ impl Dyld {
 
         self.patch_ctw_lexical_cast_float(bundle, mem);
         Self::patch_ctw_logic_rate(bundle, mem);
+        crate::autumn_trace::init(bundle.bundle_identifier());
 
         // Warlords and Autumn Dynasty keep the real C++ throw path, so the
         // `__throw_*` and `_S_construct` patches below stay off for them.

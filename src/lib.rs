@@ -28,6 +28,7 @@
 mod log;
 mod abi;
 mod audio;
+mod autumn_trace;
 mod bundle;
 mod cpu;
 mod debug;

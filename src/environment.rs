@@ -1479,6 +1479,8 @@ impl Environment {
             }
             crate::debug::service(&self);
             crate::profile::report_if_due(|i| self.dyld.linked_host_function_name(i));
+            crate::autumn_trace::seed_unlocks(&mut self.fs);
+            crate::autumn_trace::sample(&self.mem);
 
             if stepping {
                 self.remaining_ticks = None;
